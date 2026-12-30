@@ -19,9 +19,21 @@ const SECRET = 'canary-environ-secret';
 const TRANSCRIPT = 'canary-transcript';
 const NO_BWRAP = guardUnavailable() !== null && 'sin bwrap en esta máquina';
 
-let root = '';
-before(() => (root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'duckhunt-claude-guard-')))));
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'duckhunt-claude-guard-')));
 after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+// clavar symlinks pide más que bwrap: `unshare` sin privilegios (ubuntu lo restringe, también en la ci) y util-linux >= 2.40.
+function pinUnavailable(): string | false {
+  const link = path.join(root, 'pin-probe');
+  fs.symlinkSync('.', link);
+  try {
+    execFileSync('unshare', ['--user', '--map-current-user', '--keep-caps', '--mount', '--', 'mount', '--bind', '-o', 'X-mount.nocanonicalize', '--', link, link], { stdio: 'ignore' });
+    return false;
+  } catch {
+    return 'esta máquina no deja clavar symlinks';
+  }
+}
+const NO_PIN = NO_BWRAP || pinUnavailable();
 
 const put = (file: string, text: string): void => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -104,7 +116,7 @@ test('un enlace protegido que no lleva a nada no se puede proteger: lanza', () =
 });
 
 [false, true].forEach((linked) =>
-  test(`no se planta nada en la config de claude (${linked ? 'enlazada a otra carpeta' : 'en su sitio'}) y el login se renueva`, { skip: NO_BWRAP }, () => {
+  test(`no se planta nada en la config de claude (${linked ? 'enlazada a otra carpeta' : 'en su sitio'}) y el login se renueva`, { skip: linked ? NO_PIN : NO_BWRAP }, () => {
     const h = home(`plant-${linked}`, linked);
     const plan = claudeGuardPlan(h.run);
     assert.equal(claudeGuardFailure(plan, h.repo, process.env), null);
@@ -202,7 +214,7 @@ test('pid propio: no ve el environ de otro proceso; del runtime dir solo faltan 
 });
 
 test('cancelar el run mata también lo que dejó en segundo plano', { skip: NO_BWRAP }, async () => {
-  const h = home('kill', true);
+  const h = home('kill', NO_PIN === false);
   const beat = path.join(h.repo, 'beat');
   const { command, args } = claudeGuardCommand(claudeGuardPlan(h.run), 'sh', ['-c', `(while :; do echo x >> ${beat}; sleep 0.05; done) & echo up; wait`]);
   const child = spawn(command, args, { cwd: h.repo, detached: true, stdio: ['ignore', 'pipe', 'ignore'] });

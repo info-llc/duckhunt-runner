@@ -83,7 +83,7 @@ On Linux you can also run Claude's edit conversations inside bubblewrap (`bwrap`
 }
 ```
 
-With it on, an edit conversation can't change what Claude runs when it starts (`settings.json`, `settings.local.json`, hooks, plugins, skills, agents and commands in `~/.claude`), read Claude sessions that other projects already had, or see any process but its own. It works when those files are symlinks to your dotfiles, which needs util-linux 2.40 or later. If the guard can't start, the run fails and says why.
+With it on, an edit conversation can't change what Claude runs when it starts (`settings.json`, `settings.local.json`, hooks, plugins, skills, agents and commands in `~/.claude`), read Claude sessions that other projects already had, or see any process but its own. It works when those files are symlinks to your dotfiles, which needs util-linux 2.40 or later and a system that lets `unshare` create user namespaces (Ubuntu restricts that by default). If the guard can't start, the run fails and says why.
 
 What changes for the run: it can't edit your own skills or commands, `sudo` and `systemctl --user` don't work, and whatever it leaves in the background stops when the run does. It isn't a full sandbox: the rest of your home stays writable, and access to Docker gets around it.
 
