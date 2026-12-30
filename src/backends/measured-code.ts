@@ -35,7 +35,8 @@ const SHARED_CODE = [
 ] as const;
 
 /** lo que mide cada `backends verify` (un directorio acaba en `/`). */
-export const CODEX_MEASURED_CODE: readonly string[] = ['backends/codex/', ...SHARED_CODE];
+// token-usage: lo que cuenta el tope de tokens (G18).
+export const CODEX_MEASURED_CODE: readonly string[] = ['backends/codex/', 'backends/token-usage.js', ...SHARED_CODE];
 export const OPENCODE_MEASURED_CODE: readonly string[] = [
   'backends/acp/',
   'backends/guard/',

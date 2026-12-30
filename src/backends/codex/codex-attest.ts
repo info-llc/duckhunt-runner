@@ -40,6 +40,12 @@ export const CODEX_DRIVER_GATES: readonly string[] = ['G14', 'G15'];
 // el ptrace_scope mínimo para token_isolation.
 const PTRACE_SCOPE_MIN = 1;
 
+/** la puerta que demuestra el tope de tokens (t#892): sin ella en PASS no se anuncia y codex no toma investigaciones. */
+export const CODEX_TOKEN_CAP_GATE = 'G18';
+
+/** ¿demostró el binario que se puede cortar un turno por sus tokens? */
+export const codexCapsTokens = (record: CodexVerifyRecord | null): boolean => record !== null && record.results.some((r) => r.id === CODEX_TOKEN_CAP_GATE && r.verdict === GATE_VERDICT.pass);
+
 /** el registro con el que se puede contar para esa versión (ver cabecera); null = con ninguno. */
 export const codexUsableRecord = (record: CodexVerifyRecord | null, known: boolean): CodexVerifyRecord | null =>
   record !== null && (known || CODEX_GATES.every((g) => record.results.some((r) => r.id === g.id && r.verdict === GATE_VERDICT.pass))) ? record : null;

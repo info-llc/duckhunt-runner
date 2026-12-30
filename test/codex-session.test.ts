@@ -37,7 +37,7 @@ const item = (method: 'item/started' | 'item/completed', it: Record<string, unkn
 // corre un segmento contra el falso; resuelve con su resultado al cerrarse stdin (como haría el app-server al salir).
 async function segment(
   fake: FakeCodexAppServer,
-  over: { resume?: string | null; approve?: boolean } = {},
+  over: { resume?: string | null; approve?: boolean; budgetTokens?: number; stop?: () => void } = {},
 ): Promise<{ result: CodexSegmentResult; feed: FeedEvent[]; approvals: CodexApproval[]; toolCalls: unknown[] }> {
   const feed: FeedEvent[] = [];
   const approvals: CodexApproval[] = [];
@@ -56,10 +56,11 @@ async function segment(
     },
     ctx: CTX,
     feed: { push: (e: FeedEvent) => feed.push(e) } as never,
+    budgetTokens: over.budgetTokens ?? null,
     log: '[test]',
   });
   const done = new Promise<void>((resolve) => fake.toServer.once('finish', () => resolve()));
-  const session = seg.open(fake.toServer);
+  const session = seg.open(fake.toServer, over.stop && (() => (over.stop!(), fake.toServer.end())));
   readline.createInterface({ input: fake.toClient }).on('line', (l) => session.line(l));
   await done;
   session.closed();
@@ -168,12 +169,48 @@ test('contextOf: last.totalTokens y la ventana; sin ventana, null', () => {
   assert.equal(contextOf({ total: {} }, 0), null);
 });
 
+// un aviso de tokens: por cada unidad, 10 de entrada (4 de caché) y 1 de salida, o sea 7 nuevos.
+const usage = (turnId: string, total: number, last: number): ScriptedRequest => {
+  const b = (n: number): object => ({ totalTokens: n * 11, inputTokens: n * 10, cachedInputTokens: n * 4, outputTokens: n, reasoningOutputTokens: 0 });
+  return { method: 'thread/tokenUsage/updated', params: { threadId: 'thr_1', turnId, tokenUsage: { last: b(last), total: b(total), modelContextWindow: null } }, notification: true };
+};
+const reportOf = (result: CodexSegmentResult) => codexReport({ exitCode: 0, killedBy: null, stderrTail: '', result }, undefined);
+const interrupts = (fake: FakeCodexAppServer) => fake.log.filter((l) => l.dir === 'in' && l.message.method === 'turn/interrupt');
+
 test('tokens del segmento: el total del hilo menos lo que llevaba al empezar el turno, sin sumar repetidos ni turnos de antes', async () => {
-  const usage = (turnId: string, total: number, last: number): ScriptedRequest => {
-    const b = (n: number): object => ({ totalTokens: n * 11, inputTokens: n * 10, cachedInputTokens: n * 4, outputTokens: n, reasoningOutputTokens: 0 });
-    return { method: 'thread/tokenUsage/updated', params: { threadId: 'thr_1', turnId, tokenUsage: { last: b(last), total: b(total), modelContextWindow: null } }, notification: true };
-  };
   const { result } = await segment(new FakeCodexAppServer([usage('turn_viejo', 100, 30), usage('turn_1', 120, 20), usage('turn_1', 120, 20), usage('turn_1', 150, 30)]));
   assert.deepEqual(result.tokens, { inputTokens: 500, cachedInputTokens: 200, outputTokens: 50 });
   assert.deepEqual(codexReport({ exitCode: 0, killedBy: null, stderrTail: '', result }, undefined).tokens, result.tokens);
+});
+
+test('tope de tokens: cuenta lo nuevo del segmento (sin caché ni turnos de antes), interrumpe una vez e informa de presupuesto', async () => {
+  const fake = new FakeCodexAppServer([usage('turn_1', 1010, 10), usage('turn_1', 1019, 9), usage('turn_1', 1030, 11), usage('turn_1', 1040, 10)], { untilInterrupt: 'closes' });
+  const { result } = await segment(fake, { budgetTokens: 140 });
+  assert.deepEqual(interrupts(fake).map((l) => [l.message.params, l.schemaErrors]), [[{ threadId: 'thr_1', turnId: 'turn_1' }, []]]);
+  assert.equal(result.turnStatus, 'interrupted');
+  const report = reportOf(result);
+  assert.deepEqual([report.status, report.errorKind, report.sessionId], ['failed', 'budget', 'thr_1']);
+  assert.match(report.error!, /^tope de tokens alcanzado: 280 tokens nuevos/);
+});
+
+test('tope de tokens: por debajo no se interrumpe, y un turno que acaba por su cuenta al pasarlo es un turno completo', async () => {
+  const under = new FakeCodexAppServer([usage('turn_1', 19, 19)]);
+  assert.equal(reportOf((await segment(under, { budgetTokens: 140 })).result).status, 'done');
+  assert.equal(interrupts(under).length, 0);
+  const report = reportOf((await segment(new FakeCodexAppServer([usage('turn_1', 20, 20)]), { budgetTokens: 140 })).result);
+  assert.deepEqual([report.status, report.errorKind], ['done', undefined]);
+});
+
+test('tope de tokens: si codex no cierra el turno interrumpido, se para el proceso y sigue siendo el tope', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const fake = new FakeCodexAppServer([usage('turn_1', 20, 20)], { untilInterrupt: 'ignores' });
+  let stops = 0;
+  const done = segment(fake, { budgetTokens: 140, stop: () => void stops++ });
+  while (interrupts(fake).length === 0) await new Promise((r) => setImmediate(r));
+  t.mock.timers.tick(9_999);
+  assert.equal(stops, 0);
+  t.mock.timers.tick(1);
+  const { result } = await done;
+  assert.equal(stops, 1);
+  assert.equal(reportOf(result).errorKind, 'budget');
 });

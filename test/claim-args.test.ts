@@ -773,3 +773,10 @@ test('varios repos: un solo --add-dir tras el mcp-config y el deny de los de sol
   const without = new Set(OPTIONAL_FLAGS.filter((f) => f !== '--add-dir'));
   assert.throws(() => argsFor(raw, { addDirs: ['/w/web'], supported: without }), /no soporta --add-dir/);
 });
+
+test('limits.budgetTokens (t#892): un entero positivo; sin forma, el claim no vale (nunca corre sin el tope que traía)', () => {
+  const claim = (limits: unknown) => rawClaim({ profile: 'read', seed: 'prompt' }, { tools: { allowed: ['Read'], disallowed: [] }, limits });
+  assert.deepEqual(parseClaim(claim({ budgetTokens: 500_000 })).limits, { budgetTokens: 500_000 });
+  assert.equal('limits' in parseClaim(claim(undefined)), false);
+  [{}, { budgetTokens: 0 }, { budgetTokens: '500000' }, { budgetTokens: null }, 5].forEach((bad) => assert.throws(() => parseClaim(claim(bad)), /limits\.budgetTokens/));
+});

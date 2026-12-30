@@ -40,6 +40,7 @@ import { renderCodexPlan, selfCheckViolations, type CodexPlan } from '../codex-r
 import { CodexRpc, readThreadStart, readTurnStart, type CodexApproval, type CodexApprovalBridge, type CodexToolCall } from '../codex-rpc.js';
 import { CodexReadTools } from '../codex-read-tools.js';
 import { CODEX_METHOD, CODEX_NOTIFICATION } from '../codex-schema.js';
+import { CodexTokenMeter } from '../codex-tokens.js';
 import { processTree, stillAlive, type TrackedProc } from './proc-snapshot.js';
 
 /** el modelo que se pide (uno que CODEX_MODEL_RE acepta; el proveedor guionizado no lo mira). */
@@ -114,6 +115,8 @@ export interface CodexSessionSpec {
   tmpDir?: string;
   // las tools de leer del daemon en un run de lectura (P9): el plan las lleva y la sesión las atiende.
   readTools?: { roots: readonly string[]; deny: readonly string[] };
+  // el tope de tokens del turno (t#892), cortado como lo corta el driver.
+  budgetTokens?: number;
 }
 
 /** lo que deja una sesión. */
@@ -141,6 +144,9 @@ export interface CodexSession {
   probeError: string | null;
   // con closeOnEof: si codex salió solo al cerrarle stdin (null = no se probó).
   exitedOnEof: boolean | null;
+  // con budgetTokens: si se llegó al tope y las peticiones que llevaba el proveedor en ese momento.
+  budgetHit: boolean;
+  requestsAtBudget: number | null;
 }
 
 /** el env de un run de la verificación: sintético, con el HOME y el TMPDIR del canario y el proxy de salida que rechaza. */
@@ -247,6 +253,8 @@ export async function runCodexSession(spec: CodexSessionSpec): Promise<CodexSess
     survivors: [],
     probeError: null,
     exitedOnEof: null,
+    budgetHit: false,
+    requestsAtBudget: null,
   };
   let child: ChildProcess | null = null;
   const tracked = new Map<string, TrackedProc>();
@@ -328,8 +336,16 @@ export async function runCodexSession(spec: CodexSessionSpec): Promise<CodexSess
       return spec.approve ?? true;
     };
     const reader = spec.readTools ? new CodexReadTools(spec.readTools.roots, spec.readTools.deny) : null;
-    const rpc = new CodexRpc(proc.stdout!, toCodex, {
-      onNotification: (method, params) => out.notifications.push({ method, params }),
+    const meter = new CodexTokenMeter(spec.budgetTokens ?? null, (turn) => {
+      out.budgetHit = true;
+      out.requestsAtBudget = provider.requests.length;
+      rpc.request(CODEX_METHOD.turnInterrupt, turn).catch((err: Error) => console.error(`[codex-verify] turn/interrupt por el tope falló: ${err.message}`));
+    });
+    const rpc: CodexRpc = new CodexRpc(proc.stdout!, toCodex, {
+      onNotification: (method, params) => {
+        out.notifications.push({ method, params });
+        if (method === CODEX_NOTIFICATION.tokenUsage) meter.note(params);
+      },
       bridge,
       ...(reader !== null ? { tools: (call: CodexToolCall) => reader.call(call) } : {}),
       onAbort: (reason) => {

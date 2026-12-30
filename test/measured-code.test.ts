@@ -16,6 +16,7 @@ const IMPORT_RE = /^(?:import|export)\b[^;]*?from '(\.[^']+)';/gm;
 
 // lo que importan los módulos medidos y no entra en la huella, con su porqué.
 const UNMEASURED: Readonly<Record<string, string>> = {
+  'audit.js': 'el código con el que la auditoría local anota el corte por el tope',
   'backends/acp/opencode-driver.js': 'el cli de verify de codex despacha el de opencode, que lleva su huella',
   'backends/acp/verify/opencode-verify.js': 'ídem',
   'backends/aws-credentials.js': 'la aws del run va en el env, que G12 mide que llega; ~/.aws sigue negado (G2)',

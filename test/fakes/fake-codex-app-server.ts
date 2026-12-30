@@ -3,7 +3,8 @@
 // una petición server→client se valida contra el esquema de su respuesta, y lo que pasa queda en `log`. contesta
 // initialize, thread/start (devolviendo lo que se puso), thread/resume (P8: de los hilos que conoce; si no, error),
 // turn/start y turn/interrupt, y al empezar un turno lanza las peticiones server→client del guion (y sus notificaciones,
-// en orden) antes de cerrarlo con turn/completed (con `afterAnswers`, cuando el cliente contestó todas).
+// en orden) antes de cerrarlo con turn/completed (con `afterAnswers`, cuando el cliente contestó todas; con `untilInterrupt`,
+// solo al interrumpirlo, o nunca).
 
 import { PassThrough } from 'node:stream';
 import { paramsSchema, responseSchema, schemaErrors, vendoredSubset } from '../../src/backends/codex/codex-schema.js';
@@ -44,7 +45,7 @@ export class FakeCodexAppServer {
 
   constructor(
     private readonly script: readonly ScriptedRequest[] = [],
-    private readonly opts: { profile?: string | null; threads?: readonly string[]; afterAnswers?: boolean; turnStatus?: string } = {},
+    private readonly opts: { profile?: string | null; threads?: readonly string[]; afterAnswers?: boolean; turnStatus?: string; untilInterrupt?: 'closes' | 'ignores' } = {},
   ) {
     this.toServer.setEncoding('utf8');
     this.toServer.on('data', (chunk: string) => {
@@ -121,12 +122,16 @@ export class FakeCodexAppServer {
         this.waiting.set(sid, r.method);
         this.send({ id: sid, method: r.method, params: r.params });
       });
+      if (this.opts.untilInterrupt) return;
       if (this.opts.afterAnswers && this.pendingAnswers > 0) {
         this.completion = complete;
         return;
       }
       return complete();
     }
-    if (method === 'turn/interrupt') return this.send({ id, result: {} });
+    if (method === 'turn/interrupt') {
+      this.send({ id, result: {} });
+      if (this.opts.untilInterrupt === 'closes') this.send({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: params.turnId, status: 'interrupted', items: [] } } });
+    }
   }
 }

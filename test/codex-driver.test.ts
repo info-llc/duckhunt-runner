@@ -140,7 +140,7 @@ test('verificado: se anuncia y corre un run de codex con las tools de la platafo
   const announced = internalsOf.drivers.announce(HOST_FACTS);
   const codex = announced?.find((b) => b.id === 'codex');
   assert.ok(codex, 'codex en los backends del claim');
-  assert.deepEqual(codex.capabilities, ['prompt', 'autonomy', 'autonomy_bypass', 'multi_repo', 'extra_repo_changes', 'slash_commands']);
+  assert.deepEqual(codex.capabilities, ['prompt', 'autonomy', 'autonomy_bypass', 'multi_repo', 'extra_repo_changes', 'slash_commands', 'seed_budget_tokens']);
   ['closed_policy', 'strict_mcp', 'control_private', 'process_contained', 'secret_paths'].forEach((a) => assert.ok(codex.attestations.some((x) => x.id === a), a));
   const auth = fakeMcp(t);
   const claim = codexClaim();
@@ -182,6 +182,13 @@ test('sin registro de verify, o con una puerta en FAIL, codex se anuncia sin sop
 test('una versión de codex nueva con el mismo esquema se ofrece solo con todas las puertas en PASS; una conocida pierde solo lo que falla', async (t) => {
   const { d } = await daemon(t, 'new-version');
   const { drivers } = d as unknown as Drivers;
+  // sin demostrar que corta por tokens (G18) sigue corriendo, pero no lo anuncia: no toma investigaciones.
+  const caps = async (): Promise<string[]> => {
+    await drivers.detect();
+    return drivers.announce(HOST_FACTS)?.find((b) => b.id === 'codex')?.capabilities ?? [];
+  };
+  await verified(GATE_VERDICT.pass, ['G18']);
+  assert.ok((await caps()).includes('prompt') && !(await caps()).includes('seed_budget_tokens'));
   const announced = async (): Promise<string> => {
     await drivers.detect();
     const codex = drivers.announce(HOST_FACTS)?.find((b) => b.id === 'codex');

@@ -127,9 +127,9 @@ What a run needs depends on its kind. This is what each agent can take when all 
 | Read conversation | `attended_read` | yes | no |
 | Unattended read run | `unattended_read` | yes | no |
 | Unattended edit run | `unattended_edit` | yes | no |
-| Investigation | `template` | no | no |
+| Investigation | `template` | yes | no |
 
-Investigations need a spending cap, and neither agent enforces one yet.
+Investigations need a spending cap. Codex takes them only while you have a token cap set in duckhunt: the runner counts the new tokens of each turn (cached ones don't count) and interrupts it between two model calls once it reaches the cap, so it can go over by one answer. That is checked too (G18). OpenCode has no cap yet.
 
 Codex reports tokens instead of dollars, so a platform with a `budgetUsdPerDay` is not offered Codex until you also give it a `tokensPerDay` (new tokens; cached ones don't count).
 
