@@ -12,7 +12,7 @@
 //   (backend-verifier.ts), y encendido en la config pero apagado se anuncia sin soporte, con su motivo (offReason).
 // - capabilities de P8: prompt, autonomía (manual y bypass; auto es un hueco del plan), multi-repo y sus cambios. sin
 //   shell de lectura, memoria, volver atrás, subagentes ni hablar en vivo. modelo y esfuerzo, con su catálogo; aws y
-//   navegador, si la máquina los tiene.
+//   navegador, si la máquina los tiene. el tope de tokens de una investigación (t#892), con su puerta (G18) en PASS.
 // - por segmento (prepare): el plan (planCodex, que lanza ante cualquier hueco o regla), el tmp propio del run (TMPDIR,
 //   escribible en el perfil; se borra al cerrar el segmento), el home de la conversación reescrito y verificado, la auth enlazada (decisión 6: el auth.json del home es un symlink al de la persona, si lo
 //   tiene; nunca una copia), el git de los worktrees enlazados (G13) y las tools de la plataforma listadas con el token
@@ -35,21 +35,22 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AttemptFacts } from '../../audit.js';
+import { BUDGET_EXHAUSTED_SUBTYPE, type AttemptFacts } from '../../audit.js';
 import { resolveOnPath, binarySha256 } from '../../conformance/cli-binary.js';
 import { hostOs } from '../../conformance/conformance-cache.js';
 import { askPermission, PERMISSION_TIMING } from '../../permission-server.js';
 import { ptraceScope } from '../../ptrace-scope.js';
 import { osReadDenyPaths } from '../../secret-paths.js';
 import type { StatusReport } from '../../status-report.js';
-import { BACKEND_CAPABILITY, GRANT_TYPE, RUN_CLASS_ATTESTATIONS, RUN_CLASS, RUNNER_BACKEND, RUNNER_CAPABILITY, type BackendAttestationClaim, type ToolsetV1 } from '../../vendor/runner-protocol/index.js';
+import { BACKEND_CAPABILITY, GRANT_TYPE, RUN_CLASS_ATTESTATIONS, RUN_CLASS, RUN_ERROR_KIND, RUNNER_BACKEND, RUNNER_CAPABILITY, type BackendAttestationClaim, type ToolsetV1 } from '../../vendor/runner-protocol/index.js';
 import { runnerVersion } from '../../version.js';
 import type { AgentDriver, HostFacts, PreparedSegment, SegmentIo, SegmentOutcome, SegmentSpec, ShadowInput, ShadowVerdict } from '../agent-driver.js';
 import { LocalMcpTools } from '../../local-mcp-tools.js';
 import { awsSegmentEnv, wantsAws } from '../aws-credentials.js';
 import { spawnAgent } from '../spawn-agent.js';
+import { quotaTokens } from '../token-usage.js';
 import { backendTmpDir, makeBackendTmpDir } from '../home-gc.js';
-import { codexAttestations, codexDriverReady, codexUsableRecord } from './codex-attest.js';
+import { codexAttestations, codexCapsTokens, codexDriverReady, codexUsableRecord } from './codex-attest.js';
 import { unwrapCommand } from './codex-feed.js';
 import { codexGitAdmins, ensureCodexGitAdmin } from './codex-git.js';
 import { codexCatalogHome, codexHomePath, sandboxDenyPaths, writeCodexHome } from './codex-home.js';
@@ -245,7 +246,7 @@ export class CodexDriver implements AgentDriver {
   capabilities(facts: HostFacts): string[] {
     if (!this.enabled()) return [];
     const models = this.catalog.list();
-    return [...CODEX_CAPABILITIES, ...(facts.hasAws ? [RUNNER_CAPABILITY.aws] : []), ...(facts.browser ? [RUNNER_CAPABILITY.browser] : []), ...(models.length > 0 ? [RUNNER_CAPABILITY.model] : []), ...(this.catalog.hasEfforts() ? [RUNNER_CAPABILITY.effort] : [])];
+    return [...CODEX_CAPABILITIES, ...(codexCapsTokens(this.usable()) ? [BACKEND_CAPABILITY.seedBudgetTokens] : []), ...(facts.hasAws ? [RUNNER_CAPABILITY.aws] : []), ...(facts.browser ? [RUNNER_CAPABILITY.browser] : []), ...(models.length > 0 ? [RUNNER_CAPABILITY.model] : []), ...(this.catalog.hasEfforts() ? [RUNNER_CAPABILITY.effort] : [])];
   }
 
   models(): readonly string[] {
@@ -310,7 +311,7 @@ export class CodexDriver implements AgentDriver {
     const { result } = attempt;
     return {
       report: codexReport(attempt, resumed),
-      facts: { killedBy: attempt.killedBy, exitCode: attempt.exitCode, isError: result.turnStatus !== CODEX_TURN_STATUS.completed, subtype: result.turnStatus } satisfies AttemptFacts,
+      facts: { killedBy: attempt.killedBy, exitCode: attempt.exitCode, isError: result.turnStatus !== CODEX_TURN_STATUS.completed, subtype: budgetHit(result) ? BUDGET_EXHAUSTED_SUBTYPE : result.turnStatus } satisfies AttemptFacts,
       toolsByName: result.toolsByName,
       commands: () => null,
     };
@@ -328,13 +329,14 @@ export class CodexDriver implements AgentDriver {
       tools: toolsHandler(prepared),
       ctx: io.ctx,
       feed: io.feed,
+      budgetTokens: claim.limits?.budgetTokens ?? null,
       log: `${io.log} run ${claim.run.id}:`,
     });
     const exit = await spawnAgent(
       { command: this.command, args: plan.argv, cwd: res.cwd.dir, env: { ...env, ...plan.env.set }, stdin: true, timeoutMs: claim.timeoutMs },
       spec.lease,
       { log: io.log, runId: claim.run.id, verboseLog: io.verboseLog, workdir: res.note, progress: (n, extra) => io.progress(n, extra), toolCallsAt: () => io.turnBase().toolCalls },
-      (stdin) => session.open(stdin),
+      (stdin, stop) => session.open(stdin, stop),
     );
     return { ...exit, result: session.result };
   }
@@ -461,6 +463,9 @@ function linkedCatalogHome(): string {
   return home;
 }
 
+// ¿lo cortó su tope? un turno que acabó por su cuenta antes de la interrupción es un turno completo.
+const budgetHit = (r: CodexSegmentResult): boolean => r.budgetExhausted && r.turnStatus !== CODEX_TURN_STATUS.completed;
+
 /** el body de /status de un intento de codex (ver cabecera): sin coste (desconocido, nunca 0). */
 export function codexReport(a: CodexAttempt, resumed: boolean | undefined): StatusReport {
   const r = a.result;
@@ -479,6 +484,8 @@ export function codexReport(a: CodexAttempt, resumed: boolean | undefined): Stat
   if (a.killedBy === 'timeout') return { ...base, error: 'timeout: el run superó el tiempo máximo' };
   if (a.killedBy === 'shutdown') return { ...base, error: 'el daemon se detuvo durante el run' };
   if (r.turnStatus === CODEX_TURN_STATUS.completed) return { ...base, status: 'done', ...(r.text ? { result: r.text } : {}) };
+  // el tope manda sobre cómo se cerró el turno: interrumpido, parado o con la sesión cortada.
+  if (budgetHit(r)) return { ...base, errorKind: RUN_ERROR_KIND.budget, error: `tope de tokens alcanzado: ${r.tokens ? quotaTokens(r.tokens) : 0} tokens nuevos en este turno` };
   const why = r.error ?? (r.turnStatus === CODEX_TURN_STATUS.failed ? `codex terminó el turno con error${r.turnError ? `: ${r.turnError}` : ''}` : r.turnStatus === CODEX_TURN_STATUS.interrupted ? 'codex interrumpió el turno' : `codex terminó sin cerrar el turno (exit code ${a.exitCode})`);
   return { ...base, error: why };
 }

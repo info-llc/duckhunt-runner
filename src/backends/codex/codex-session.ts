@@ -11,8 +11,9 @@
 //   informe no lleva costUsd (desconocido, nunca 0).
 // - el contexto: `last.totalTokens` del último thread/tokenUsage/updated y su ventana (null si codex no la dice); las
 //   compactaciones, los items contextCompaction.
-// - los tokens del segmento (t#893): `total` es el acumulado del hilo, también al reanudarlo, así que se resta el que había
-//   al empezar el turno (el primer `total` del turno menos su `last`); sumar cada `last` contaría los repetidos.
+// - los tokens del segmento (t#893) y su tope (t#892) los cuenta codex-tokens.ts. al llegar al tope se interrumpe el turno
+//   (turn/interrupt) y, si codex no lo cierra en BUDGET_INTERRUPT_GRACE_MS, se para el proceso: un tope no espera a nadie.
+//   el turno que acaba por su cuenta antes de la interrupción es un turno completo.
 // - el checkpoint (t#894): el id del turno que codex dio por completado; uno fallido o interrumpido no es un sitio al que volver.
 // - nunca lanza: lo que falla queda en el resultado.
 // non-goals: el proceso (spawn-agent.ts), hablar a mitad de turno y los turnos en el mismo proceso (live_input: siguiente
@@ -27,10 +28,13 @@ import { CODEX_ITEM, CODEX_TOOL_ITEMS, codexFeedEvents } from './codex-feed.js';
 import { CODEX_PROFILE_ID, type CodexPlan } from './codex-render.js';
 import { CodexRpc, readThreadStart, readTurnStart, type CodexApprovalBridge, type CodexToolHandler } from './codex-rpc.js';
 import { CODEX_METHOD, CODEX_NOTIFICATION } from './codex-schema.js';
+import { CodexTokenMeter, type CodexTurnRef } from './codex-tokens.js';
 
 /** cómo acabó el turno según turn/completed. */
 export const CODEX_TURN_STATUS = { completed: 'completed', failed: 'failed', interrupted: 'interrupted' } as const;
 const TEXT_MAX_CHARS = 2_000;
+// lo que se espera a que codex cierre un turno interrumpido por su tope.
+const BUDGET_INTERRUPT_GRACE_MS = 10_000;
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -47,6 +51,8 @@ export interface CodexSegmentInput {
   tools: CodexToolHandler | undefined;
   ctx: FeedContext;
   feed: EventUploader | null;
+  // el tope de tokens del segmento (`limits.budgetTokens`); null = sin tope.
+  budgetTokens: number | null;
   // prefijo del log (`[runner] run 12:`).
   log: string;
 }
@@ -69,6 +75,8 @@ export interface CodexSegmentResult {
   context: RunContextUsage | undefined;
   // lo gastado en el segmento; undefined = codex no lo dijo.
   tokens: RunTokenUsage | undefined;
+  // llegó a su tope de tokens.
+  budgetExhausted: boolean;
   // el turno que acabó, para retomar el hilo en él; undefined = no lo cerró.
   checkpoint: string | undefined;
 }
@@ -90,25 +98,30 @@ export class CodexSegment {
     toolsByName: {},
     context: undefined,
     tokens: undefined,
+    budgetExhausted: false,
     checkpoint: undefined,
   };
-  // el total del hilo antes de este turno (ver cabecera).
-  private tokensBefore: Required<RunTokenUsage> | null = null;
-  private tokensTurn: string | null = null;
+  private readonly meter: CodexTokenMeter;
+  // para el proceso si codex no cierra el turno interrumpido (spawn-agent.ts).
+  private stop: () => void = () => undefined;
+  private stopTimer: NodeJS.Timeout | null = null;
   private compactions = 0;
   private turnId: string | null = null;
   private finished = false;
 
-  constructor(private readonly input: CodexSegmentInput) {}
+  constructor(private readonly input: CodexSegmentInput) {
+    this.meter = new CodexTokenMeter(input.budgetTokens, (turn) => this.budgetReached(turn));
+  }
 
   /** lo que dejó la sesión (completo tras `closed`). */
   get result(): CodexSegmentResult {
     return this.out;
   }
 
-  /** la ProcessSession de spawnAgent sobre el stdin del proceso. */
-  open(stdin: Writable | null): ProcessSession {
+  /** la ProcessSession de spawnAgent sobre el stdin del proceso; `stop` lo para. */
+  open(stdin: Writable | null, stop: () => void = () => undefined): ProcessSession {
     this.stdin = stdin;
+    this.stop = stop;
     if (stdin === null) {
       this.out.error = 'codex sin stdin';
     } else {
@@ -130,6 +143,7 @@ export class CodexSegment {
       context: () => this.out.context,
       limits: () => undefined,
       closed: () => {
+        if (this.stopTimer !== null) clearTimeout(this.stopTimer);
         this.fromCodex.end();
         this.rpc?.abort('closed');
       },
@@ -186,7 +200,8 @@ export class CodexSegment {
     }
     if (method === CODEX_NOTIFICATION.tokenUsage) {
       this.out.context = contextOf(p.tokenUsage, this.compactions) ?? this.out.context;
-      this.spent(str(p.turnId), p.tokenUsage);
+      this.meter.note(p);
+      this.out.tokens = this.meter.tokens;
     }
     if (method === CODEX_NOTIFICATION.turnCompleted && isObj(p.turn) && (this.turnId === null || p.turn.id === this.turnId)) {
       this.out.turnStatus = str(p.turn.status);
@@ -202,15 +217,16 @@ export class CodexSegment {
     }
   }
 
-  // lo gastado hasta aquí en el segmento (ver cabecera).
-  private spent(turn: string | null, usage: unknown): void {
-    const [total, last] = isObj(usage) ? [breakdownOf(usage.total), breakdownOf(usage.last)] : [null, null];
-    if (total === null || last === null) return;
-    // uno de un turno anterior (al reanudar) no cuenta: la base es la del turno que habla, que puede hacerlo antes de que
-    // llegue la respuesta de turn/start.
-    if (this.tokensBefore === null || turn !== this.tokensTurn) this.tokensBefore = minus(total, last);
-    this.tokensTurn = turn;
-    this.out.tokens = minus(total, this.tokensBefore);
+  // el turno llegó a su tope (ver cabecera).
+  private budgetReached({ threadId, turnId }: CodexTurnRef): void {
+    this.out.budgetExhausted = true;
+    console.log(`${this.input.log} tope de tokens alcanzado: se interrumpe el turno`);
+    this.stopTimer = setTimeout(() => {
+      console.warn(`${this.input.log} codex no cerró el turno interrumpido: se para el proceso`);
+      this.stop();
+    }, BUDGET_INTERRUPT_GRACE_MS);
+    if (this.rpc === null || threadId === null || turnId === null) return this.stop();
+    this.rpc.request(CODEX_METHOD.turnInterrupt, { threadId, turnId }).catch((err: Error) => console.warn(`${this.input.log} turn/interrupt falló: ${err.message}`));
   }
 
   // sin nada más que pedirle: stdin cerrado, el app-server sale.
@@ -220,19 +236,6 @@ export class CodexSegment {
     if (this.stdin?.writable) this.stdin.end();
   }
 }
-
-// un TokenUsageBreakdown de codex; null si no se entiende.
-function breakdownOf(v: unknown): Required<RunTokenUsage> | null {
-  if (!isObj(v)) return null;
-  const [inputTokens, outputTokens] = [count(v.inputTokens), count(v.outputTokens)];
-  return inputTokens !== null && outputTokens !== null ? { inputTokens, cachedInputTokens: count(v.cachedInputTokens) ?? 0, outputTokens } : null;
-}
-
-const minus = (a: Required<RunTokenUsage>, b: Required<RunTokenUsage>): Required<RunTokenUsage> => ({
-  inputTokens: Math.max(0, a.inputTokens - b.inputTokens),
-  cachedInputTokens: Math.max(0, a.cachedInputTokens - b.cachedInputTokens),
-  outputTokens: Math.max(0, a.outputTokens - b.outputTokens),
-});
 
 /** el contexto del hilo principal de un thread/tokenUsage/updated; null si no se entiende. */
 export function contextOf(usage: unknown, compactions: number): RunContextUsage | null {

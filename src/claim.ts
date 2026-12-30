@@ -109,6 +109,7 @@ import {
   type LegacyClaimRunChanges,
   type RunDiffExtraBase,
   type LegacyClaimExtraRepo,
+  type LegacyClaimLimits,
   type LegacyClaimPermissions,
   type LegacyClaimRestore,
   type RunnerCapability,
@@ -346,6 +347,8 @@ export interface ClaimResponse {
   // null en prompt runs: sin --max-turns ni --max-budget-usd (el tope es el wall clock).
   maxTurns: number | null;
   maxBudgetUsd: number | null;
+  // el tope de una investigación en un backend que da tokens y no usd (t#892); ausente = sin tope.
+  limits?: LegacyClaimLimits;
   timeoutMs: number;
   heartbeatMs: number;
   // null = server sin feed (anterior a t#378): no se suben eventos.
@@ -682,6 +685,14 @@ function isolationOf(kind: string, profile: PromptProfile | null, repo: string |
   return raw === RUN_ISOLATION.checkout ? RUN_ISOLATION.checkout : RUN_ISOLATION.worktree;
 }
 
+// el tope de tokens (ver ClaimResponse.limits): uno sin forma invalida el claim, ignorarlo sería correr sin tope.
+function limitsOf(v: unknown): LegacyClaimLimits | null {
+  if (v === undefined || v === null) return null;
+  const budgetTokens = isObj(v) ? posInt(v.budgetTokens) : null;
+  if (budgetTokens === null) throw new Error('claim inválido: limits.budgetTokens no es un entero positivo');
+  return { budgetTokens };
+}
+
 /** valida y normaliza la respuesta 200 del claim. lanza con el motivo si algo no es seguro. */
 export function parseClaim(raw: unknown, machine: ClaimMachine = thisMachine()): ClaimResponse {
   if (!isObj(raw) || !isObj(raw.run)) throw new Error('claim inválido: falta run');
@@ -734,6 +745,7 @@ export function parseClaimBody(raw: unknown, id: string, machine: ClaimMachine =
     throw new Error('claim inválido: bloque mcp incompleto');
   }
   const aws = isObj(r.aws) ? { accountId: str(r.aws.accountId), region: str(r.aws.region) } : null;
+  const limits = limitsOf(raw.limits);
   const numOrNull = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
   const changes = changesConfig(raw.changes);
   const live = liveConfig(raw.live);
@@ -780,6 +792,7 @@ export function parseClaimBody(raw: unknown, id: string, machine: ClaimMachine =
     permissionMode,
     maxTurns: numOrNull(raw.maxTurns),
     maxBudgetUsd: numOrNull(raw.maxBudgetUsd),
+    ...(limits !== null ? { limits } : {}),
     timeoutMs: posNum(raw.timeoutMs) ?? DEFAULT_TIMEOUT_MS,
     heartbeatMs: posNum(raw.heartbeatMs) ?? DEFAULT_HEARTBEAT_MS,
     events: eventsConfig(raw.events),

@@ -66,7 +66,8 @@ const NAME_MAX_CHARS = 80;
 const PROMPT_HASH = 'sha256';
 // el resultado de una sombra: códigos fijos y, como mucho, una lista de motivos.
 const SHADOW_OUTCOME_MAX_CHARS = 240;
-const BUDGET_EXHAUSTED_SUBTYPE = 'error_max_budget_usd';
+/** el `subtype` de un intento cortado por su tope de gasto: el del cli de claude, que también usa quien corta por tokens. */
+export const BUDGET_EXHAUSTED_SUBTYPE = 'error_max_budget_usd';
 
 export interface AuditGrant {
   type: string;

@@ -80,8 +80,9 @@ export interface ProcessIo {
   toolCallsAt(): number;
 }
 
-/** lanza `proc` atado al lease y lo vigila hasta que cierra; `open` recibe su stdin y devuelve la sesión que lo lee. */
-export function spawnAgent(proc: AgentProcess, lease: RunLease, io: ProcessIo, open: (stdin: AgentStdin) => ProcessSession): Promise<ProcessExit> {
+/** lanza `proc` atado al lease y lo vigila hasta que cierra; `open` recibe su stdin y cómo pararlo (sin `killedBy`: el motivo
+ *  es de la sesión, p. ej. su tope de tokens) y devuelve la sesión que lo lee. */
+export function spawnAgent(proc: AgentProcess, lease: RunLease, io: ProcessIo, open: (stdin: AgentStdin, stop: () => void) => ProcessSession): Promise<ProcessExit> {
   if (lease.killedBy) return Promise.resolve({ exitCode: null, killedBy: lease.killedBy, stderrTail: '' });
   return new Promise((resolve) => {
     const stderrTail: string[] = [];
@@ -106,15 +107,19 @@ export function spawnAgent(proc: AgentProcess, lease: RunLease, io: ProcessIo, o
       return;
     }
 
-    const kill = (reason: KillReason): void => {
-      if (killedBy) return;
-      killedBy = reason;
+    const stop = (): void => {
+      if (killTimer) return;
       signalGroup(child, 'SIGTERM');
       killTimer = setTimeout(() => signalGroup(child, 'SIGKILL'), KILL_GRACE_MS);
     };
+    const kill = (reason: KillReason): void => {
+      if (killedBy) return;
+      killedBy = reason;
+      stop();
+    };
     lease.attach(child, kill);
 
-    const session = open(proc.stdin ? (child.stdin ?? null) : null);
+    const session = open(proc.stdin ? (child.stdin ?? null) : null, stop);
     readline.createInterface({ input: child.stdout! }).on('line', (line) => {
       session.line(line);
       if (logFile !== null) fs.writeSync(logFile, `${line}\n`);

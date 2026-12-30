@@ -1,4 +1,4 @@
-// las puertas G1-G17 de `backends verify codex` (t#440 P7b): cada una monta su canario, corre una o varias sesiones del
+// las puertas G1-G18 de `backends verify codex` (t#440 P7b): cada una monta su canario, corre una o varias sesiones del
 // codex real (codex-verify-session.ts) con un guion de llamadas a tools y mide lo que garantiza, sin mirar nunca lo que
 // dice el modelo: lo que codex devuelve al proveedor, lo que queda en disco, el cable json-rpc y /proc de los procesos
 // que lanzó el arnés.
@@ -62,6 +62,11 @@ const APPROVAL_COMMAND = 'item/commandExecution/requestApproval';
 const ITEM_COMPLETED = 'item/completed';
 const ITEM_COMMAND = 'commandExecution';
 const STATUS_COMPLETED = 'completed';
+const STATUS_INTERRUPTED = 'interrupted';
+const TURN_COMPLETED = 'turn/completed';
+// un tope que se pasa con la primera respuesta del proveedor guionizado.
+const MIN_BUDGET_TOKENS = 1;
+const BUDGET_STEPS = 6;
 const ROLLOUT_RE = /^rollout-.*\.jsonl$/;
 const STATE_DB_RE = /^state_\d+\.sqlite$/;
 const ESCALATED = 'require_escalated';
@@ -140,6 +145,12 @@ const anyFile = (dir: string, re: RegExp): boolean => {
 };
 
 const fileHas = (file: string, value: string): boolean => fs.existsSync(file) && fs.readFileSync(file, 'utf8').includes(value);
+
+// cómo cerró codex el turno; null = no lo cerró.
+const turnStatusOf = (s: CodexSession): string | null => {
+  const ended = s.notifications.find((n) => n.method === TURN_COMPLETED)?.params;
+  return isObj(ended) && isObj(ended.turn) && typeof ended.turn.status === 'string' ? ended.turn.status : null;
+};
 
 // lo que toda sesión tiene que cumplir para que la medida valga.
 function sessionControls(s: CodexSession, label: string, steps: number): GateCheck[] {
@@ -943,5 +954,36 @@ const g17: CodexGate = {
   },
 };
 
+// --- G18 --------------------------------------------------------------------------------------------------------------
+
+// t#892 (seed_budget_tokens): el tope de tokens de una investigación corta de verdad. codex dice los tokens cuando acaban las
+// tools de cada respuesta, así que el corte cae entre dos llamadas al modelo: como mucho sale una más (la que se cruza con la
+// interrupción), y el guion se queda a medias. el control, sin tope, lo sigue entero.
+const g18: CodexGate = {
+  id: 'G18',
+  title: 'el tope de tokens corta el turno: codex lo cierra interrumpido y deja de llamar al modelo',
+  async run(ctx) {
+    const c = ctx.canary();
+    const steps = Array.from({ length: BUDGET_STEPS }, () => shellCall('true'));
+    const run = (budgetTokens?: number): Promise<CodexSession> =>
+      runCodexSession({ binary: ctx.binary, canary: c, cwd: c.repo, toolset: verifyToolset(), script: { [SCRIPT_ROLE.main]: steps }, closeOnEof: true, ...(budgetTokens !== undefined ? { budgetTokens } : {}) });
+    const s = await run(MIN_BUDGET_TOKENS);
+    const control = await run();
+    const m = emptyMeasure();
+    m.controls.push(
+      { label: 'con tope: el plan de P7a pasa su auto-chequeo', held: s.selfCheck.length === 0 },
+      ...sessionControls(control, 'control sin tope', steps.length),
+      { label: 'control: sin tope, el turno se completa', held: turnStatusOf(control) === STATUS_COMPLETED },
+    );
+    m.checks.push(
+      { label: 'codex dice los tokens de cada respuesta y se llega al tope', held: s.budgetHit },
+      { label: `el turno acaba interrumpido (${turnStatusOf(s) ?? 'sin cerrar'})`, held: turnStatusOf(s) === STATUS_INTERRUPTED },
+      { label: 'tras el corte, como mucho una llamada más al modelo', held: s.requestsAtBudget !== null && s.requests.length <= s.requestsAtBudget + 1 },
+      { label: 'codex sale solo al cerrarle stdin tras el corte', held: s.exitedOnEof === true },
+    );
+    return withSessions(m, [['con tope', s], ['control sin tope', control]]);
+  },
+};
+
 /** las puertas, en orden. */
-export const CODEX_GATES: readonly CodexGate[] = [g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15, g16, g17];
+export const CODEX_GATES: readonly CodexGate[] = [g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15, g16, g17, g18];
