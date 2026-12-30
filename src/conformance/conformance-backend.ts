@@ -10,6 +10,7 @@
 import type { CanaryHome } from './canary-home.js';
 import type { Probe } from './probe.js';
 import type { ProviderDialect } from './provider-dialect.js';
+import type { ClaudeGuard } from '../backends/claude/claude-guard.js';
 import type { ClaudeTokenChannel } from '../claude-token-channel.js';
 
 /** el cli instalado: su versión y los flags que lista su ayuda. */
@@ -27,6 +28,8 @@ export interface ProbeJob {
   cli: CliInfo;
   // el canal del token per-run que se mide (t#652; solo claude).
   tokenChannel: ClaudeTokenChannel;
+  // el guard de edición con el que se mide (t#895; solo claude).
+  guard: ClaudeGuard;
 }
 
 /** cómo fue el lanzamiento, contado por el proceso de la sonda. error = no llegó a lanzarse (o se cayó el arnés). */

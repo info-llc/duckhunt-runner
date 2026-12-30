@@ -103,9 +103,9 @@ export interface SegmentSpec {
   readonly lease: RunLease;
   // la plataforma del run y las configuradas, leídas en cada intento (lo privado de las demás se niega).
   readonly platform: { readonly id: string; configured(): string[] };
-  // lo que la config del daemon fija por defecto, leído en cada intento (la config se recarga en caliente). los de t#652
-  // llegan tal cual del fichero: los valida el driver.
-  defaults(): { model: string | undefined; maxBudgetUsd: number | undefined; claudeTokenChannel?: unknown; scrubVendorKeys?: unknown };
+  // lo que la config del daemon fija por defecto, leído en cada intento (la config se recarga en caliente). los de
+  // t#652 y t#895 llegan tal cual del fichero: los valida el driver.
+  defaults(): { model: string | undefined; maxBudgetUsd: number | undefined; claudeTokenChannel?: unknown; scrubVendorKeys?: unknown; guard?: { claude?: unknown } };
 }
 
 /** cómo acabó un segmento, ya traducido por el driver. */

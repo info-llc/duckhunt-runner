@@ -155,7 +155,7 @@ export async function launchClaudeProbe(job: ProbeJob, signal: AbortSignal): Pro
     resourceMcp: NO_MCP,
     lease: new RunLease(claim.run.id),
     platform: { id: LEGACY_PLATFORM_ID, configured: () => [] },
-    defaults: () => ({ model: undefined, maxBudgetUsd: undefined, claudeTokenChannel: job.tokenChannel }),
+    defaults: () => ({ model: undefined, maxBudgetUsd: undefined, claudeTokenChannel: job.tokenChannel, guard: { claude: job.guard } }),
   };
   signal.addEventListener('abort', () => spec.lease.kill(STOP_REASON), { once: true });
   try {

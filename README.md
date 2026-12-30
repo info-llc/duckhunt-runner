@@ -73,6 +73,20 @@ A few boundaries worth knowing:
 - Denied paths cover your credentials (`~/.aws`, `~/.ssh`) and the daemon's own state, including this machine's config file.
 - Read runs can write Claude's own memory for the repo, which your later sessions there load. Settings → Agents turns that off.
 
+On Linux you can also run Claude's edit conversations inside bubblewrap (`bwrap`). It is off by default:
+
+```json
+{
+  "defaults": {
+    "guard": { "claude": "edit" }
+  }
+}
+```
+
+With it on, an edit conversation can't change what Claude runs when it starts (`settings.json`, `settings.local.json`, hooks, plugins, skills, agents and commands in `~/.claude`), read Claude sessions that other projects already had, or see any process but its own. It works when those files are symlinks to your dotfiles, which needs util-linux 2.40 or later. If the guard can't start, the run fails and says why.
+
+What changes for the run: it can't edit your own skills or commands, `sudo` and `systemctl --user` don't work, and whatever it leaves in the background stops when the run does. It isn't a full sandbox: the rest of your home stays writable, and access to Docker gets around it.
+
 Each conversation works in its own git worktree, cut from `origin/<branch>`, so it can't disturb your working copy. It survives between steps, so its edits are still there when you answer or follow up; the daemon cleans it up later, never when it holds uncommitted changes. In the conversation, `/` suggests your commands and skills, `@` suggests files, attachments travel with your message, and editing one of your earlier messages continues the conversation from there.
 
 ## Other agents

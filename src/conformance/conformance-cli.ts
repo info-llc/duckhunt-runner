@@ -16,13 +16,14 @@ import { binarySha256, resolveOnPath } from './cli-binary.js';
 import { cachePath, harnessId, hostOs, readCached, writeCached, type ConformanceKey } from './conformance-cache.js';
 import { hasProblems, reportLines } from './conformance-report.js';
 import { runConformance } from './run-conformance.js';
+import { CLAUDE_GUARD, type ClaudeGuard } from '../backends/claude/claude-guard.js';
 import { CLAUDE_TOKEN_CHANNEL, type ClaudeTokenChannel } from '../claude-token-channel.js';
 import { RUNNER_BACKEND } from '../vendor/runner-protocol/index.js';
 
 /** exit codes de `conformance`. */
 export const CONFORMANCE_EXIT = { ok: 0, problems: 1, usage: 64 } as const;
 
-export const CONFORMANCE_USAGE = `uso: duckhunt-runner conformance <backend> [--refresh] [--json] [--keep] [--probe <id>]… [--token-channel legacy|hardened]
+export const CONFORMANCE_USAGE = `uso: duckhunt-runner conformance <backend> [--refresh] [--json] [--keep] [--probe <id>]… [--token-channel legacy|hardened] [--guard off|edit]
   mide sin modelo ni tokens qué garantías de seguridad cumple el cli de agente instalado (un proveedor de modelo
   guionizado en local y un HOME canario por sonda). la medida se guarda por versión, sha256 del binario y sistema.
   backends: ${conformanceBackendIds().join(', ')}
@@ -31,12 +32,13 @@ export const CONFORMANCE_USAGE = `uso: duckhunt-runner conformance <backend> [--
   --keep      conserva el canario de cada sonda (para mirarlo a mano)
   --probe     solo esa sonda (repetible; no se guarda)
   --token-channel  el canal del token per-run que se mide (claude_code, t#652; por defecto legacy)
+  --guard     el guard de las conversaciones de edición con el que se mide (claude_code, t#895; por defecto off)
 exit: 0 sin problemas · 1 alguna sonda FAIL o ERROR · 64 uso
 `;
 
-const FLAG = { refresh: '--refresh', json: '--json', keep: '--keep', probe: '--probe', tokenChannel: '--token-channel' } as const;
+const FLAG = { refresh: '--refresh', json: '--json', keep: '--keep', probe: '--probe', tokenChannel: '--token-channel', guard: '--guard' } as const;
 // los flags que llevan valor detrás.
-const VALUED = new Set<string>([FLAG.probe, FLAG.tokenChannel]);
+const VALUED = new Set<string>([FLAG.probe, FLAG.tokenChannel, FLAG.guard]);
 const DETECT_HOME_PREFIX = 'duckhunt-conformance-detect-';
 
 interface Parsed {
@@ -46,6 +48,7 @@ interface Parsed {
   keep: boolean;
   probes: string[];
   tokenChannel: ClaudeTokenChannel;
+  guard: ClaudeGuard;
 }
 
 // los argumentos, o el motivo de uso.
@@ -55,12 +58,14 @@ function parse(args: readonly string[]): Parsed | string {
   const channels = args.flatMap((a, i) => (args[i - 1] === FLAG.tokenChannel ? [a] : []));
   const tokenChannel = channels.at(-1) ?? CLAUDE_TOKEN_CHANNEL.legacy;
   if (!(Object.values(CLAUDE_TOKEN_CHANNEL) as string[]).includes(tokenChannel)) return `${FLAG.tokenChannel} no es ${Object.values(CLAUDE_TOKEN_CHANNEL).join(' ni ')}`;
+  const guard = args.flatMap((a, i) => (args[i - 1] === FLAG.guard ? [a] : [])).at(-1) ?? CLAUDE_GUARD.off;
+  if (!(Object.values(CLAUDE_GUARD) as string[]).includes(guard)) return `${FLAG.guard} no es ${Object.values(CLAUDE_GUARD).join(' ni ')}`;
   const known = new Set<string>(Object.values(FLAG));
   const positional = args.filter((a, i) => !known.has(a) && !VALUED.has(args[i - 1] ?? ''));
   const unknown = positional.filter((a) => a.startsWith('-'));
   if (unknown.length > 0) return `flag desconocido: ${unknown.join(' ')}`;
   if (positional.length !== 1) return 'falta el backend (uno)';
-  return { backend: positional[0]!, refresh: args.includes(FLAG.refresh), json: args.includes(FLAG.json), keep: args.includes(FLAG.keep), probes, tokenChannel: tokenChannel as ClaudeTokenChannel };
+  return { backend: positional[0]!, refresh: args.includes(FLAG.refresh), json: args.includes(FLAG.json), keep: args.includes(FLAG.keep), probes, tokenChannel: tokenChannel as ClaudeTokenChannel, guard: guard as ClaudeGuard };
 }
 
 /** corre el comando (ver cabecera) y devuelve su exit code. */
@@ -86,12 +91,17 @@ export async function conformanceCommand(args: readonly string[]): Promise<numbe
     console.error(`\`${backend.command}\` no arranca (--version): no se puede medir`);
     return CONFORMANCE_EXIT.problems;
   }
+  const guarded = p.guard !== CLAUDE_GUARD.off;
+  if (guarded && backend.id !== RUNNER_BACKEND.claudeCode) {
+    console.error(`${FLAG.guard} solo mide el guard de ${RUNNER_BACKEND.claudeCode}`);
+    return CONFORMANCE_EXIT.usage;
+  }
   if (p.tokenChannel !== CLAUDE_TOKEN_CHANNEL.legacy && backend.id !== RUNNER_BACKEND.claudeCode) {
     console.error(`${FLAG.tokenChannel} solo mide el canal de ${RUNNER_BACKEND.claudeCode}`);
     return CONFORMANCE_EXIT.usage;
   }
   const hardened = p.tokenChannel !== CLAUDE_TOKEN_CHANNEL.legacy;
-  const key: ConformanceKey = { backend: backend.id, version: cli.version, sha256: await binarySha256(binary), os: hostOs(), harness: harnessId(backend), ...(hardened ? { tokenChannel: p.tokenChannel } : {}) };
+  const key: ConformanceKey = { backend: backend.id, version: cli.version, sha256: await binarySha256(binary), os: hostOs(), harness: harnessId(backend), ...(hardened ? { tokenChannel: p.tokenChannel } : {}), ...(guarded ? { guard: p.guard } : {}) };
   const partial = p.probes.length > 0;
   const cached = p.refresh || partial ? null : readCached(key);
   const record =
@@ -106,6 +116,7 @@ export async function conformanceCommand(args: readonly string[]): Promise<numbe
       ...(partial ? { only: p.probes } : {}),
       keep: p.keep,
       ...(hardened ? { tokenChannel: p.tokenChannel } : {}),
+      ...(guarded ? { guard: p.guard } : {}),
       onProbe: (o, keptAt) => console.error(`· ${o.id}: ${o.verdict}${keptAt ? ` (canario en ${keptAt})` : ''}`),
     }));
   if (cached === null && !partial) console.error(`medida guardada en ${writeCached(key, record)}`);
