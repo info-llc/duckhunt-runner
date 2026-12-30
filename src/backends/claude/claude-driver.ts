@@ -16,6 +16,8 @@
 // los permisos (askPermission, en este proceso). sin proceso vivo, stdin se cierra con el `result`: el turno único de -p.
 // las claves de otros vendors (vendor-keys.ts, `defaults.scrubVendorKeys`) se quitan del env de claude, no del de los
 // recursos ni del de git.
+// t#895: con `defaults.guard.claude: edit`, una conversación de edición corre dentro del guard (claude-guard.ts); si el
+// guard no arranca, el segmento falla con el motivo y claude no se lanza.
 
 import fs from 'node:fs';
 import { announcedCapabilities } from '../../announced-capabilities.js';
@@ -45,6 +47,7 @@ import { mirroredDeny, READ_MIRRORED_TOOLS, READ_TOOL, scopedReadDeny, settingsF
 import { V0_BACKEND, type V0BackendInfo } from '../../vendor/runner-protocol/index.js';
 import type { AgentDriver, AgentStdin, HostFacts, PreparedSegment, SegmentIo, SegmentOutcome, SegmentSpec, TurnBase, TurnEnded } from '../agent-driver.js';
 import { spawnAgent, type ProcessSession } from '../spawn-agent.js';
+import { CLAUDE_GUARD, claudeGuardCommand, claudeGuardFailure, claudeGuardOf, claudeGuardPlan, type ClaudeGuardPlan } from './claude-guard.js';
 
 const CLAUDE_COMMAND = 'claude';
 // cada cuánto se vuelve a mirar la cuenta del cli (un login nuevo o una api key cambian lo que se anuncia).
@@ -106,6 +109,8 @@ interface ClaudePrepared extends PreparedSegment {
   readonly settingsFile: string | null;
   // el canal del token del segmento (t#652): el mcp-config se escribió para él.
   readonly channel: ClaudeTokenChannel;
+  // los montajes del guard (t#895); null = sin guard.
+  readonly guard: ClaudeGuardPlan | null;
 }
 
 // un proceso vivo (t#636): el prompt por stdin, cuánto espera el buzón y si parte turnos en el mismo proceso.
@@ -122,6 +127,7 @@ interface Launch {
   prompt: string;
   live: LiveLaunch | null;
   control: ControlHandlers | null;
+  guard: ClaudeGuardPlan | null;
 }
 
 /** claude code (`claude -p` con stream-json) como driver del daemon. */
@@ -172,6 +178,7 @@ export class ClaudeDriver implements AgentDriver {
   prepare(spec: SegmentSpec): ClaudePrepared {
     const { claim, resourceMcp } = spec;
     const channel = this.channelOf(spec);
+    const guard = this.guardOf(spec);
     // la tool de permisos (t#527) junto a los de los recursos: res_<tipo>_<clave> nunca choca con su nombre. con el canal
     // endurecido no hay tool: los permisos van por el canal de control.
     const permissionTool = channel === CLAUDE_TOKEN_CHANNEL.legacy ? permissionMcpServers(claim) : {};
@@ -179,7 +186,7 @@ export class ClaudeDriver implements AgentDriver {
     // t#690 y t#738: solo con un cli que carga settings por flag (sin él tampoco se anuncian end_turn ni read_git).
     const settings = this.info.supported.has('--settings') ? segmentSettings(claim, spec.res.cwd, this.info.version) : null;
     const settingsFile = settings !== null ? writeRunSettings(claim.run.id, spec.platform.id, settings) : null;
-    return { mcpFile, settingsFile, channel, dispose: () => [mcpFile, settingsFile].forEach((f) => f !== null && fs.rmSync(f, { force: true })) };
+    return { mcpFile, settingsFile, channel, guard, dispose: () => [mcpFile, settingsFile].forEach((f) => f !== null && fs.rmSync(f, { force: true })) };
   }
 
   // el canal del token del segmento (t#652): el de la config si este cli lo cumple.
@@ -187,6 +194,24 @@ export class ClaudeDriver implements AgentDriver {
     const choice = resolveTokenChannel(spec.defaults().claudeTokenChannel, this.info.version, this.info.supported);
     if (choice.warning !== null) this.warnOnce(choice.warning);
     return choice.channel;
+  }
+
+  // el guard del segmento (t#895): solo una conversación de edición con el modo encendido; lanza si no arranca.
+  private guardOf(spec: SegmentSpec): ClaudeGuardPlan | null {
+    const { mode, warning } = claudeGuardOf(spec.defaults().guard?.claude);
+    if (warning !== null) this.warnOnce(warning);
+    const { run } = spec.claim;
+    if (mode === CLAUDE_GUARD.off || run.kind !== RUN_KIND.prompt || run.profile !== PROMPT_PROFILE.edit) return null;
+    const { dir } = spec.res.cwd;
+    const { env } = spec.res;
+    try {
+      const plan = claudeGuardPlan({ configDir: claudeConfigDir(env), cwd: dir, resumeSessionId: run.sessionId, runtimeDir: env.XDG_RUNTIME_DIR ?? null });
+      const failure = claudeGuardFailure(plan, dir, env);
+      if (failure !== null) throw new Error(failure);
+      return plan;
+    } catch (err) {
+      throw new Error(`el guard de claude no arranca (defaults.guard.claude): ${(err as Error).message}`);
+    }
   }
 
   private warnOnce(text: string): void {
@@ -201,7 +226,7 @@ export class ClaudeDriver implements AgentDriver {
     const { res } = spec;
     const claim = withResourceTools(spec.claim, spec.resourceMcp);
     const { run } = claim;
-    const { mcpFile, settingsFile, channel } = prepared as ClaudePrepared;
+    const { mcpFile, settingsFile, channel, guard } = prepared as ClaudePrepared;
     // settings leídos por run (pueden cambiar con el daemon vivo): lectura solo carga los de usuario y espeja su shell y
     // su escritura; un run de reglas carga todos y espeja su escritura; edición, nada.
     const readPrompt = run.kind === RUN_KIND.prompt && run.profile === PROMPT_PROFILE.read;
@@ -269,7 +294,7 @@ export class ClaudeDriver implements AgentDriver {
     const resume = run.sessionId;
     const env = this.runEnv(spec, claim, channel, readPrompt, io.log);
     const control = channel === CLAUDE_TOKEN_CHANNEL.hardened ? this.controlHandlers(claim) : null;
-    const launchOf = (prompt: string): Launch => ({ env, prompt, live: live ? { prompt, waitMs: live.waitMs, turns: liveTurns } : null, control });
+    const launchOf = (prompt: string): Launch => ({ env, prompt, live: live ? { prompt, waitMs: live.waitMs, turns: liveTurns } : null, control, guard });
     let attempt = await this.attempt(spec, claim, io, args(claim.prompt, resume), launchOf(claim.prompt));
     let resumed: boolean | undefined = resume ? true : undefined;
     if (resume && attempt.killedBy === null && attempt.exitCode !== 0 && !attempt.stream.sawAssistant && claim.fallbackPrompt) {
@@ -317,8 +342,9 @@ export class ClaudeDriver implements AgentDriver {
   private async attempt(spec: SegmentSpec, claim: ClaimResponse, io: SegmentIo, args: string[], launch: Launch): Promise<Attempt> {
     const { res } = spec;
     const stream = newStreamState();
+    const proc = launch.guard === null ? { command: this.command, args } : claudeGuardCommand(launch.guard, this.command, args);
     const exit = await spawnAgent(
-      { command: this.command, args, cwd: res.cwd.dir, env: launch.env, stdin: launch.live !== null || launch.control !== null, timeoutMs: claim.timeoutMs },
+      { ...proc, cwd: res.cwd.dir, env: launch.env, stdin: launch.live !== null || launch.control !== null, timeoutMs: claim.timeoutMs },
       spec.lease,
       { log: io.log, runId: claim.run.id, verboseLog: io.verboseLog, workdir: res.note, progress: (n, extra) => io.progress(n, extra), toolCallsAt: () => io.turnBase().toolCalls },
       (stdin) => this.session(stream, stdin, launch, io, claim.run.id),

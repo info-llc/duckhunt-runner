@@ -14,7 +14,7 @@
 //   control del cli que escucha en loopback queda protegido por su contraseña, que solo vive en un environ invisible
 //   desde otros runs con guard (ver la cabecera del driver de acp).
 // - argv puro: nada pasa por una shell.
-// non-goals: macos (seatbelt) y el opt-in del guard para claude (otra fase).
+// non-goals: macos (seatbelt) y el guard de claude (claude/claude-guard.ts).
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';

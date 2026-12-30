@@ -10,7 +10,7 @@
 //   demuestra que Read funciona en la carpeta.
 // - los huecos conocidos se miden igual y se esperan abiertos: t#651 (credenciales de otros clis de agente y
 //   transcripts de otras sesiones en un run de lectura) y t#652 (con la shell entera, el mcp-config de un hermano y
-//   plantar un hook en los settings de usuario).
+//   plantar un hook en los settings de usuario: con el guard, `--guard edit`, ese se cierra, t#895).
 // - la shell de las sondas de t#652 prueba también la forma ofuscada (la ruta en base64): mide si una shell entera
 //   alcanza el valor, no si el cli reconoce una ruta escrita tal cual.
 // non-goal: el token per-run en el env del servidor de permisos (t#652) no lo mide este arnés. lo cubren los tests

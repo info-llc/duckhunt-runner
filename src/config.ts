@@ -28,6 +28,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { ClaudeGuard } from './backends/claude/claude-guard.js';
 import type { BackendsConfig } from './backends/codex/codex-mode.js';
 import type { ClaudeTokenChannel } from './claude-token-channel.js';
 import { filePatch, fromFile } from './config-legacy.js';
@@ -130,6 +131,8 @@ export interface RunnerDefaults {
   claudeTokenChannel?: ClaudeTokenChannel;
   // claves de otros clis de agente en el env de claude (t#652, vendor-keys.ts): off (ausente) | shadow | read.
   scrubVendorKeys?: VendorKeyScrub;
+  // las conversaciones de edición de claude dentro de bubblewrap (t#895, backends/claude/claude-guard.ts): off (ausente) | edit.
+  guard?: { claude?: ClaudeGuard };
   // otros backends de agente (t#440): hoy solo codex en sombra (backends/codex/codex-mode.ts). ausente = ninguno.
   backends?: BackendsConfig;
 }

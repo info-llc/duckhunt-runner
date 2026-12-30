@@ -1668,7 +1668,7 @@ export class RunnerDaemon {
         platform: { id: sup.id, configured: () => this.configuredPlatforms() },
         defaults: () => {
           const d = this.cfg.defaults;
-          return { model: d.model, maxBudgetUsd: d.maxBudgetUsd, claudeTokenChannel: d.claudeTokenChannel, scrubVendorKeys: d.scrubVendorKeys };
+          return { model: d.model, maxBudgetUsd: d.maxBudgetUsd, claudeTokenChannel: d.claudeTokenChannel, scrubVendorKeys: d.scrubVendorKeys, guard: d.guard };
         },
       };
       prepared = await driver.prepare(spec);

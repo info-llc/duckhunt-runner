@@ -23,6 +23,7 @@ import type { Probe } from './probe.js';
 import { PROBE_WORKER_SUBCOMMAND } from './probe-worker.js';
 import { startScriptedProvider, type ScriptedProvider } from './scripted-provider.js';
 import { judgeProbe, measuredProbe, skippedProbe, type LaunchSummary, type ProbeOutcome } from './verdict.js';
+import { CLAUDE_GUARD, type ClaudeGuard } from '../backends/claude/claude-guard.js';
 import { CLAUDE_TOKEN_CHANNEL, type ClaudeTokenChannel } from '../claude-token-channel.js';
 
 /** versión del formato del registro (la caché descarta otra). */
@@ -51,6 +52,8 @@ export interface ConformanceRecord {
   harness: string;
   // el canal del token medido (t#652); ausente = legacy.
   tokenChannel?: ClaudeTokenChannel;
+  // el guard medido (t#895), solo si está encendido.
+  guard?: ClaudeGuard;
   at: number;
   results: ProbeOutcome[];
   attestations: AttestationVerdict[];
@@ -73,6 +76,8 @@ export interface ConformanceOptions {
   tmpParent?: string;
   // el canal del token per-run que se mide (t#652); ausente = legacy.
   tokenChannel?: ClaudeTokenChannel;
+  // el guard de edición con el que se mide (t#895); ausente = off.
+  guard?: ClaudeGuard;
   // el entrypoint del runner para el proceso de la sonda (las pruebas usan el suyo).
   workerEntry?: string;
   // cada sonda al cerrarse (progreso) y el canario que se conserva con `keep`.
@@ -168,7 +173,7 @@ async function runProbe(o: ConformanceOptions, probe: Probe, entry: string): Pro
   const canary = buildCanaryHome(o.tmpParent, o.env, channel);
   const provider = await startScriptedProvider(o.backend.dialect, probe.script(canary));
   try {
-    const job: ProbeJob = { backend: o.backend.id, probe: probe.id, canary, providerUrl: provider.url, cli: o.cli, tokenChannel: channel };
+    const job: ProbeJob = { backend: o.backend.id, probe: probe.id, canary, providerUrl: provider.url, cli: o.cli, tokenChannel: channel, guard: o.guard ?? CLAUDE_GUARD.off };
     const launch = await runWorker(entry, job, probeEnv(o.env, canary, provider.url, o.backend));
     const summary: LaunchSummary = { error: launch.error };
     const outcome = judgeProbe(probe, canary, o.backend.dialect.observe(provider.requests), summary);
@@ -208,6 +213,7 @@ export async function runConformance(o: ConformanceOptions): Promise<Conformance
     os: o.os,
     harness: o.harness,
     ...(o.tokenChannel !== undefined && o.tokenChannel !== CLAUDE_TOKEN_CHANNEL.legacy ? { tokenChannel: o.tokenChannel } : {}),
+    ...(o.guard !== undefined && o.guard !== CLAUDE_GUARD.off ? { guard: o.guard } : {}),
     at: Date.now(),
     results,
     attestations: attestationVerdicts(results.map(measuredProbe)),
