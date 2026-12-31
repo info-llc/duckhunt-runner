@@ -139,6 +139,13 @@ test('un .git que lleva a otro repo no se sigue, y su config no ejecuta nada', a
   assert.equal(fs.existsSync(ran), false);
 });
 
+test('un .git que lleva al registro de otro worktree: se medirían el HEAD y el índice del otro, así que no vale', async () => {
+  const [a, b] = [await wt('50'), await wt('51')];
+  assert.deepEqual([await isRegisteredWorktree(clone, a, env), await isRegisteredWorktree(clone, b, env)], [true, true]);
+  fs.copyFileSync(path.join(b, '.git'), path.join(a, '.git'));
+  assert.equal(await isRegisteredWorktree(clone, a, env), false);
+});
+
 test('una carpeta de worktrees que es un enlace a otro sitio no se borra', async () => {
   const outside = path.join(base, 'fuera');
   fs.mkdirSync(path.join(outside, 'worktrees', 'conv-9'), { recursive: true });

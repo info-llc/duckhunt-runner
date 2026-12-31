@@ -3,7 +3,7 @@
 // los demás uno a uno desde duckhunt.
 // - huérfano = su git ya no lo registra (el prune de otra máquina con el .git sincronizado, un .git perdido, los apartados en
 //   .orphaned/) o vive en un checkout que ya no está mapeado. el gc les preguntaba a git, que fallaba, y se quedaban para siempre.
-// - registrado = el git del CHECKOUT lo nombra en su `worktree list` y el .git del worktree lleva a ese mismo git. no basta con que git responda dentro: sin .git
+// - registrado = su .git lleva a un registro del git del CHECKOUT, y ese registro lo nombra a él. no basta con que git responda dentro: sin .git
 //   contesta por el checkout de encima (sus cambios se contaban como de la conversación), y con el registro de otra máquina
 //   el HEAD y el índice son los de allí. un .git que lleve a otro repo (lo pudo escribir un agente) no se sigue: su config
 //   podría ejecutar algo en un simple status.
@@ -36,7 +36,8 @@ const execFileP = promisify(execFile);
 const GIT_TIMEOUT_MS = 120_000;
 const GIT_MAX_BUFFER = 256 * 1024 * 1024;
 const ID_CHARS = 16;
-const WORKTREE_LINE_PREFIX = 'worktree ';
+// donde git guarda el registro de cada worktree: su HEAD, su índice y, en `gitdir`, la ruta de su .git.
+const WORKTREES_ADMIN_DIR = 'worktrees';
 // la fecha que parkWorktree añade al nombre de uno apartado.
 const PARKED_SUFFIX_RE = /-\d{4}-\d{2}-\d{2}T[\d-]+Z$/;
 // un huérfano medido no se vuelve a medir hasta pasado esto (hashea todos sus ficheros); borrarlo siempre mide otra vez.
@@ -101,8 +102,13 @@ export function worktreeSpots(checkouts: readonly { path: string; mapped: boolea
 }
 
 const COMMON_DIR = ['rev-parse', '--path-format=absolute', '--git-common-dir'];
-// nada de lo que se mira aquí debe ejecutar un hook ni un fsmonitor.
-const INERT = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
+// nada de lo que se mira aquí debe ejecutar un hook ni un fsmonitor. por el entorno y no con -c: lo heredan los submódulos.
+const INERT = [['core.fsmonitor', 'false'], ['core.hooksPath', '/dev/null']] as const;
+function inert(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const n = Number(env.GIT_CONFIG_COUNT) || 0;
+  const pairs = INERT.flatMap(([key, value], i) => [[`GIT_CONFIG_KEY_${n + i}`, key], [`GIT_CONFIG_VALUE_${n + i}`, value]]);
+  return { ...env, ...Object.fromEntries(pairs), GIT_CONFIG_COUNT: String(n + INERT.length) };
+}
 
 // el git del checkout, si es uno de verdad.
 const checkoutGitDir = async (checkout: string, env: NodeJS.ProcessEnv): Promise<string | null> =>
@@ -113,15 +119,12 @@ const isFile = (p: string): boolean => fs.lstatSync(p, { throwIfNoEntry: false }
 /** ¿es un worktree enlazado que su propio git registra en esa ruta? (ver cabecera) */
 export async function isRegisteredWorktree(checkout: string, dir: string, env: NodeJS.ProcessEnv): Promise<boolean> {
   if (!isFile(path.join(dir, '.git')) || !(await isWorktreeRoot(dir, env))) return false;
-  const [own, theirs] = await Promise.all([checkoutGitDir(checkout, env), gitMaybe(dir, COMMON_DIR, env)]);
-  if (own === null || theirs === null || fs.realpathSync(own) !== fs.realpathSync(theirs)) return false;
-  const real = fs.realpathSync(dir);
-  const list = (await gitMaybe(checkout, ['worktree', 'list', '--porcelain'], env)) ?? '';
-  return list
-    .split('\n')
-    .filter((line) => line.startsWith(WORKTREE_LINE_PREFIX))
-    .map((line) => line.slice(WORKTREE_LINE_PREFIX.length))
-    .some((p) => fs.existsSync(p) && fs.realpathSync(p) === real);
+  const [own, admin] = await Promise.all([checkoutGitDir(checkout, env), gitMaybe(dir, ['rev-parse', '--absolute-git-dir'], env)]);
+  if (own === null || admin === null || path.dirname(fs.realpathSync(admin)) !== path.join(fs.realpathSync(own), WORKTREES_ADMIN_DIR)) return false;
+  const back = path.join(admin, 'gitdir');
+  if (!isFile(back)) return false;
+  const target = path.resolve(admin, fs.readFileSync(back, 'utf-8').trim());
+  return fs.existsSync(target) && fs.realpathSync(target) === path.join(fs.realpathSync(dir), '.git');
 }
 
 const sha = (algorithm: string, data: string | Buffer): string => crypto.createHash(algorithm).update(data).digest('hex');
@@ -129,7 +132,7 @@ const printOf = (parts: readonly string[]): string => sha('sha256', parts.join('
 const sampleOf = (files: readonly string[]): string[] => files.slice(0, RUNNER_WORKTREE_SAMPLE_MAX).map((f) => f.slice(0, RUNNER_WORKTREE_PATH_MAX_CHARS));
 
 async function out(cwd: string, args: string[], env: NodeJS.ProcessEnv): Promise<string> {
-  const { stdout } = await execFileP('git', [...INERT, ...args], { cwd, env, timeout: GIT_TIMEOUT_MS, encoding: 'utf-8', maxBuffer: GIT_MAX_BUFFER });
+  const { stdout } = await execFileP('git', args, { cwd, env: inert(env), timeout: GIT_TIMEOUT_MS, encoding: 'utf-8', maxBuffer: GIT_MAX_BUFFER });
   return stdout;
 }
 
@@ -141,7 +144,7 @@ const statPrint = (file: string): string => {
 // uno registrado: lo de siempre (worktreeWork), más qué ficheros son y su huella.
 async function registeredHoldings(dir: string, env: NodeJS.ProcessEnv): Promise<WorktreeHoldings> {
   const [work, head, status] = await Promise.all([
-    worktreeWork(dir, env),
+    worktreeWork(dir, inert(env)),
     out(dir, ['rev-parse', 'HEAD'], env),
     out(dir, ['status', '--porcelain', '--no-renames', '--ignore-submodules=dirty', '--untracked-files=all', '-z'], env),
   ]);
