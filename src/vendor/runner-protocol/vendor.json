@@ -1,13 +1,13 @@
 {
   "version": "0.39.0",
   "contentHash": "e0b84fb96dba3bd2d7ccd324605ec4d4406679a012085b99770c5d651999e38d",
-  "modulesVersion": "0.47.0",
+  "modulesVersion": "0.48.0",
   "commits": {
-    "modules": "3d823c225d9c9994fd9476dede24cd48cd9d7adf",
+    "modules": "e10d5b2a9fcffd5b84c3dc87a4f06f2611458238",
     "fixtures": "1b3af24b9ef014b84c412a35fbae117ae2f1d484"
   },
   "files": {
-    "index.ts": "1e76995454692c261bf1d414a2185a1d0ecc9c633196c609d9e3a99914da5bc0",
+    "index.ts": "131d2c05fcf0b7520d67a7c8f179feb2577c89981b1d1951e0d6e82fefb71183",
     "agent-credentials.ts": "222abc95a5de754cdabb145acc542eee796ee65ffb9ef658a9b51eee418d3eb1",
     "approval-match.ts": "ea90781afe52faae6551b6beb048a0f4344df0f3428129926bcd1237035b53fc",
     "attachments.ts": "3ad683c3112c0a7650518527e45ebe40504c59e675d762532838e8173786af58",
@@ -22,7 +22,7 @@
     "end-turn.ts": "be29cee32188261ccd26debf24dbb8d05698c70c9fea642d4794f488b4abf5c2",
     "errors.ts": "356460eff01d8051d9ebffd3f4f34aa3d692df68f22720c16f9c632ae38aea60",
     "events.ts": "003130d29839fbefe42d5cfe6fd8a303cda65c21dd86791fe06a2881c663de4c",
-    "failures.ts": "70a830f66b5a4ece3bd6df71e323fa13d80809d496e2df3ae686781783c11f8b",
+    "failures.ts": "8bce34d6bff34b3fc12041e7c35c9da6c5032693df2eddcfb293642628c0f9dc",
     "fix-proof.ts": "ac7f391495f2c2f289fe518a2b78d4f6bfaf89edc8c13e9e98fdd566983726be",
     "limits.ts": "412f297046ad61b3aab8d82292d7d9fca4ae11c142813f33a82cebb38ab57705",
     "live.ts": "45d20b3b980c58bed9f282ec006d9ce8d1d2e25fae80683c806e6f0ff2fe1790",
@@ -35,6 +35,7 @@
     "toolset.ts": "43f1bc8ff39d017a7bb2ff1b3a932b94ee196dbdff1aca860de11e326344347f",
     "usage-limits.ts": "1f5ce5821bb05fe66e8981fcadc01fc00e53be7b0aa533707ce9b86d4d9f8192",
     "usage.ts": "5d6ddcf3ef582b37f358a414dc84d297feea8537740866022ecbebc2b25aca74",
-    "v0.ts": "7fa423eee4ae1a758f3a8dd97fe160054c545af4340b4c99fc4cd509196f32e2"
+    "v0.ts": "7fa423eee4ae1a758f3a8dd97fe160054c545af4340b4c99fc4cd509196f32e2",
+    "worktrees.ts": "a9f4e83678945b71fb4845574c543349588e90efdd91343f7c6f5675483eb2df"
   }
 }

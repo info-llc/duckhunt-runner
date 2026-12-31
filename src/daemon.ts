@@ -203,7 +203,7 @@ import { CONVERSATION_GC_INTERVAL_MS, listWorktreeCandidates, removeWorktrees, s
 import { attachmentFolders, removeAttachmentFolders, syncAttachments, withAttachmentsDir } from './attachments.js';
 import { withAgentNotes } from './agent-notes.js';
 import { KeyedMutex } from './keyed-mutex.js';
-import { describeFinding, REPO_HEALTH_INTERVAL_MS, repoChoices, repoFindings, repoIssues, scanRepos, type RepoChoice, type RepoIssue } from './resources/repo/health.js';
+import { describeFinding, inspectCheckouts, REPO_HEALTH_INTERVAL_MS, repoChoices, repoFindings, repoIssues, scanRepos, strandedCheckouts, type RepoChoice, type RepoIssue } from './resources/repo/health.js';
 import { ProviderRegistry } from './resources/registry.js';
 import { holdLocks, materializeRun, type MaterializedRun, type RunMcp } from './resources/lifecycle.js';
 import { browserProvider } from './resources/browser/provider.js';
@@ -215,7 +215,8 @@ import { repoProvider } from './resources/repo/provider.js';
 import { AWS_ACCOUNT_ID_RE, AWS_DEFAULT_KEY, awsProvider, machineHasAws } from './resources/aws.js';
 import { LEGACY_RESOURCE_KEYS, legacyPlatform } from './config-legacy.js';
 import { RELEASE, RESOURCE_TYPE, ResourceUnavailableError, type ReleaseOutcome } from './resources/types.js';
-import { applyRepoCommand, type RepoCommandResult } from './repo-commands.js';
+import { deleteWorktree, holdsNothing, isRegisteredWorktree, measureWorktrees, ORPHAN_MEASURE_TTL_MS, surveyed, worktreeSpots, type SurveyedWorktree, type WorktreeHoldings, type WorktreeSpot, unchanged } from './resources/repo/worktree-survey.js';
+import { applyRepoCommand, REPO_COMMAND_ACTION, type RepoCommand, type RepoCommandResult } from './repo-commands.js';
 import { RunLease } from './run-lease.js';
 import { compareRunIds } from './run-id.js';
 import { attachmentsDir, attachmentsPath, LEGACY_PLATFORM_ID, LOCAL_PLATFORM_ID, logsDir, platformHome, runConfigDir, scratchDir, slashCommandsPath } from './paths.js';
@@ -231,7 +232,7 @@ import { PLATFORM_FACTORIES } from './platforms/factories.js';
 import { Scheduler } from './platforms/scheduler.js';
 import { listenForWakes } from './platforms/wake-listener.js';
 import { PLATFORM_STATE, PlatformSupervisor, type SupervisorHooks } from './platforms/supervisor.js';
-import { isNewerRunnerVersion, REWIND_RESTORE_ERROR, RUN_BACKEND_UNAVAILABLE_ERROR, RUN_CHANGES_SCOPE, RUNNER_CAPABILITY, RUNNER_LABEL_MAX_CHARS, RUNNER_UPDATE_ERROR_MAX_CHARS, type LegacyClaimChanges, type RepoProofAnnounce, type RunChangesReport, type ToolsetShadow, type ToolsetV1, type RunContextUsage, type RunInboxCommand, V0_BACKEND } from './vendor/runner-protocol/index.js';
+import { isNewerRunnerVersion, REWIND_RESTORE_ERROR, RUN_BACKEND_UNAVAILABLE_ERROR, RUN_CHANGES_SCOPE, RUNNER_CAPABILITY, RUNNER_LABEL_MAX_CHARS, RUNNER_UPDATE_ERROR_MAX_CHARS, RUNNER_WORKTREE_KIND, RUNNER_WORKTREES_MAX, type LegacyClaimChanges, type RepoProofAnnounce, type RunChangesReport, type ToolsetShadow, type ToolsetV1, type RunContextUsage, type RunInboxCommand, V0_BACKEND } from './vendor/runner-protocol/index.js';
 import { shadowOf } from './toolset/shadow.js';
 import { intersectToolset } from './toolset/intersect.js';
 import { v0Announce } from './platforms/v0.js';
@@ -421,6 +422,9 @@ export class RunnerDaemon {
   // git sobre un mismo checkout (clave: path resuelto del checkout) y turnos exclusivos de los recursos
   // compartidos (clave: la del recurso, hoy el cwd resuelto).
   private readonly gitLocks = new KeyedMutex();
+  // la revisión de huérfanos en curso de cada plataforma y lo ya medido (worktree-survey.ts), por directorio.
+  private readonly surveys = new Map<string, Promise<void>>();
+  private readonly orphanMeasures = new Map<string, { at: number; usedAt: number; holdings: WorktreeHoldings }>();
   private readonly cwdLocks = new KeyedMutex();
   // sesiones de navegador de la config v2 (resources.browser), dónde están odysea y su vault, odysea hallado (null =
   // sin sesiones configuradas: ni se busca), la última salud de cada sesión y el mutex de los ficheros del vault.
@@ -1057,6 +1061,7 @@ export class RunnerDaemon {
       awsDefault: this.toolsetRender ? this.awsDefaultExposed(sup) : null,
       browsers: this.browsersFor(sup),
       kept: sup.keptWorktrees,
+      worktrees: legacy && allRepos ? (sup.worktrees?.slice(0, RUNNER_WORKTREES_MAX).map((w) => w.announce) ?? null) : null,
       updateFailed: legacy ? this.updateFailed : null,
       backends: this.drivers.announce(this.hostFacts(), this.pricedOnly(sup.id)),
     };
@@ -1116,6 +1121,7 @@ export class RunnerDaemon {
     // la conversación vuelve a trabajar en su worktree («pedir commit» o cualquier mensaje): deja de
     // anunciarse como conservada, o su hilo volvería a enseñar los recuentos viejos hasta el siguiente gc.
     if (sup.keptWorktrees?.some((k) => k.runId === claim.run.id)) sup.keptWorktrees = sup.keptWorktrees.filter((k) => k.runId !== claim.run.id);
+    if (sup.worktrees?.some((w) => w.spot.runId === claim.run.id)) sup.worktrees = sup.worktrees.filter((w) => w.spot.runId !== claim.run.id);
     if (this.stopping) lease.kill('shutdown');
     void this.executeRun(sup, claim, lease)
       .catch((err) => console.error(`${this.tagOf(sup)} run ${lease.runId} reventó: ${(err as Error).message}`))
@@ -1214,6 +1220,7 @@ export class RunnerDaemon {
       const before = this.cfg.repos;
       let repos = before;
       const results: RepoCommandResult[] = [];
+      let worktreesTouched = false;
       for (const cmd of commands) {
         if (disabled) {
           results.push({
@@ -1221,6 +1228,11 @@ export class RunnerDaemon {
             ok: false,
             error: sup.id === LEGACY_PLATFORM_ID ? 'este runner no acepta cambios de repos desde duckhunt (defaults.remoteRepoEdits)' : `este runner solo acepta cambios de repos de ${LEGACY_PLATFORM_ID}`,
           });
+          continue;
+        }
+        if (cmd.action === REPO_COMMAND_ACTION.removeWorktree) {
+          results.push(await this.removeWorktree(sup, cmd, env));
+          worktreesTouched = true;
           continue;
         }
         const applied = await applyRepoCommand(repos, cmd, this.candidatePaths, env);
@@ -1233,8 +1245,8 @@ export class RunnerDaemon {
         // hecho mientras tanto se conserva.
         const after = repos;
         this.cfg = { ...this.cfg, repos: saveConfig((current) => ({ repos: mergeEntries(current.repos, before, after) })).repos };
-        await this.refreshRepoHealth(true);
       }
+      if (repos !== before || worktreesTouched) await this.refreshRepoHealth(true);
       await sup.platform.ackCommands(results);
       sup.wake();
     } catch (err) {
@@ -1402,10 +1414,124 @@ export class RunnerDaemon {
 
   // --- gc de worktrees (en el loop de claim, throttled) ---
 
-  // los worktrees de una plataforma (su espacio en cada checkout), con lo que su server dice abierto.
+  // lo que el gc puede borrar y, después y sin esperarlo (mide miles de ficheros), los huérfanos y lo que se conserva (t#1045).
   private async collectWorktrees(sup: PlatformSupervisor): Promise<void> {
     if (Date.now() - sup.lastGcAt < CONVERSATION_GC_INTERVAL_MS) return;
     sup.lastGcAt = Date.now();
+    const keptDirs = await this.collectClosed(sup);
+    if (keptDirs !== null && !this.surveys.has(sup.id)) this.surveys.set(sup.id, this.surveyWorktrees(sup, new Set(keptDirs)).finally(() => this.surveys.delete(sup.id)));
+  }
+
+  // huérfanos: borra los que ya no tocan (cerrados o sin uso, como el gc) con los que no se pierde nada. lo demás, a la lista.
+  private async surveyWorktrees(sup: PlatformSupervisor, keptDirs: ReadonlySet<string>): Promise<void> {
+    try {
+      const env = scrubEnv(process.env);
+      const mapped = [...new Set(Object.values(this.cfg.repos).map((r) => path.resolve(r.path)))].map((p) => ({ path: p, mapped: true }));
+      const spots = worktreeSpots([...mapped, ...strandedCheckouts(this.cfg.repos).map((p) => ({ path: p, mapped: false }))], sup.id);
+      const known = new Set([...spots.map((s) => s.dir)]);
+      [...this.orphanMeasures.keys()].filter((dir) => !known.has(dir)).forEach((dir) => this.orphanMeasures.delete(dir));
+      const conversations = spots.flatMap((s) => (s.kind === 'conversation' ? [s.runId!] : []));
+      const open = conversations.length > 0 ? await sup.platform.openConversations([...new Set(conversations)]) : new Set<string>();
+      const byCheckout = spots.reduce((acc, s) => acc.set(s.checkout, [...(acc.get(s.checkout) ?? []), s]), new Map<string, WorktreeSpot[]>());
+      const found: SurveyedWorktree[] = [];
+      let removed = 0;
+      // i/o secuencial: un checkout cada vez, para no competir con los runs.
+      for (const [checkout, group] of byCheckout) {
+        const orphans: WorktreeSpot[] = [];
+        for (const s of group) if (!s.mapped || keptDirs.has(s.dir) || !(await isRegisteredWorktree(s.dir, env))) orphans.push(s);
+        const now = Date.now();
+        const fresh = (s: WorktreeSpot): WorktreeHoldings | null => {
+          const m = this.orphanMeasures.get(s.dir);
+          return m && !keptDirs.has(s.dir) && m.usedAt === s.lastUsedAt && now - m.at < ORPHAN_MEASURE_TTL_MS ? m.holdings : null;
+        };
+        const measured = await measureWorktrees(checkout, orphans.filter((s) => fresh(s) === null), env);
+        const repo = await this.repoOf(checkout, env);
+        for (const s of orphans) {
+          const holdings = measured.get(s.dir) ?? fresh(s)!;
+          const row = surveyed(s, holdings, repo);
+          // los runs en marcha se miran ahora: uno pudo empezar mientras se medía.
+          const busy = this.busyRunIds(sup);
+          if (s.runId !== null && busy.has(s.runId)) continue;
+          // en un checkout sin mapear solo cuenta el tiempo: podría ser de otro daemon, cuyas conversaciones este server no conoce.
+          const due = s.kind !== null && selectForRemoval([{ kind: s.mapped ? s.kind : 'run', runId: s.runId!, lastUsedAt: s.lastUsedAt }], open, now, busy).length > 0;
+          if (measured.has(s.dir) && row.announce.kind === RUNNER_WORKTREE_KIND.orphan && due && holdsNothing(holdings)) {
+            const gone = await this.gitLocks.run(checkout, async () => {
+              if (this.busyRunIds(sup).has(s.runId!) || !(await unchanged(s, holdings, env))) return false;
+              await deleteWorktree(s, holdings.registered, sup.id, env);
+              return true;
+            }).catch((err: Error) => {
+              console.error(`${this.tagOf(sup)} no se pudo borrar el worktree huérfano ${s.dir}: ${err.message}`);
+              return false;
+            });
+            if (gone) {
+              removed++;
+              continue;
+            }
+          }
+          this.orphanMeasures.set(s.dir, { at: measured.has(s.dir) ? now : this.orphanMeasures.get(s.dir)!.at, usedAt: s.lastUsedAt, holdings });
+          // uno sano y abierto de un checkout sin mapear, o un huérfano vacío que aún no toca, no pide nada.
+          if (due || !holdsNothing(holdings)) found.push(row);
+        }
+      }
+      const busy = this.busyRunIds(sup);
+      sup.worktrees = found.filter((w) => w.spot.runId === null || !busy.has(w.spot.runId)).sort((a, b) => a.spot.lastUsedAt - b.spot.lastUsedAt);
+      if (removed > 0) {
+        console.log(`${this.tagOf(sup)} gc: ${removed} worktree(s) huérfano(s) sin nada propio borrado(s)`);
+        await this.refreshRepoHealth(true);
+      }
+    } catch (err) {
+      console.error(`${this.tagOf(sup)} revisión de worktrees huérfanos falló: ${(err as Error).message}`);
+    }
+  }
+
+  private busyRunIds(sup: PlatformSupervisor): ReadonlySet<string> {
+    return new Set([...sup.leases].map((lease) => lease.runId));
+  }
+
+  // la key de un checkout: la del mapa o, sin mapear, la de su origin.
+  private async repoOf(checkout: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+    const mapped = Object.entries(this.cfg.repos).find(([, rc]) => path.resolve(rc.path) === checkout)?.[0];
+    if (mapped) return mapped;
+    const [state] = await inspectCheckouts([checkout], env);
+    return state?.key ?? null;
+  }
+
+  // la persona pidió borrar uno de la lista (t#1045): se vuelve a medir y, si ya no guarda lo mismo que vio, no se borra.
+  private async removeWorktree(sup: PlatformSupervisor, cmd: RepoCommand, env: NodeJS.ProcessEnv): Promise<RepoCommandResult> {
+    const refuse = (error: string): RepoCommandResult => ({ id: cmd.id, ok: false, error });
+    const target = sup.worktrees?.find((w) => w.announce.id === cmd.candidateId);
+    if (!target) return refuse('ese worktree ya no está en la lista de esta máquina');
+    const { spot } = target;
+    try {
+      return await this.gitLocks.run(spot.checkout, async () => {
+        if (spot.runId !== null && this.busyRunIds(sup).has(spot.runId)) return refuse('su conversación está trabajando ahora');
+        if (fs.existsSync(spot.dir)) {
+          const holdings = (await measureWorktrees(spot.checkout, [spot], env)).get(spot.dir)!;
+          const now = surveyed(spot, holdings, target.announce.repo);
+          if (now.announce.id !== target.announce.id) {
+            sup.worktrees = (sup.worktrees ?? []).map((w) => (w === target ? now : w));
+            this.orphanMeasures.delete(spot.dir);
+            return refuse('ha cambiado desde que lo viste: míralo otra vez');
+          }
+          if (spot.runId !== null && this.busyRunIds(sup).has(spot.runId)) return refuse('su conversación está trabajando ahora');
+          await deleteWorktree(spot, holdings.registered, sup.id, env);
+          console.log(`${this.tagOf(sup)} worktree ${spot.dir} borrado desde duckhunt`);
+        }
+        this.orphanMeasures.delete(spot.dir);
+        sup.worktrees = (sup.worktrees ?? []).filter((w) => w !== target);
+        // el hilo de su conversación deja de anunciarlo si no le queda otro.
+        if (spot.kind === 'conversation' && !sup.worktrees.some((w) => w.spot.runId === spot.runId)) sup.keptWorktrees = sup.keptWorktrees?.filter((k) => k.runId !== spot.runId) ?? null;
+        return { id: cmd.id, ok: true };
+      });
+    } catch (err) {
+      console.error(`${this.tagOf(sup)} no se pudo borrar el worktree ${spot.dir}: ${(err as Error).message}`);
+      return refuse('git o el disco no dejaron borrarlo: mira el log del runner');
+    }
+  }
+
+  // los worktrees de una plataforma (su espacio en cada checkout), con lo que su server dice abierto. los que conserva, o null
+  // si falló.
+  private async collectClosed(sup: PlatformSupervisor): Promise<string[] | null> {
     try {
       const candidates = listWorktreeCandidates(Object.values(this.cfg.repos).map((r) => r.path), sup.id);
       // las carpetas de adjuntos (t#680): una conversación sin repo no tiene worktree, así que se enumeran aparte y se
@@ -1415,7 +1541,7 @@ export class RunnerDaemon {
       const homes = backendHomes(sup.id);
       if (candidates.length === 0 && folders.length === 0 && homes.length === 0) {
         sup.keptWorktrees = [];
-        return;
+        return [];
       }
       const conversations = new Set([...candidates.filter((c) => c.kind === 'conversation'), ...folders, ...homes].map((c) => c.runId));
       const open = await sup.platform.openConversations([...conversations]);
@@ -1427,7 +1553,7 @@ export class RunnerDaemon {
       const targets = selectForRemoval(candidates, open, Date.now(), inFlight);
       if (targets.length === 0) {
         sup.keptWorktrees = [];
-        return;
+        return [];
       }
       const env = scrubEnv(process.env);
       const byRepo = targets.reduce((acc, c) => acc.set(c.repoPath, [...(acc.get(c.repoPath) ?? []), c]), new Map<string, WorktreeCandidate[]>());
@@ -1438,8 +1564,10 @@ export class RunnerDaemon {
       // lo que se anuncia al server: recuentos por conversación, nunca paths (worktree_report).
       sup.keptWorktrees = collected.flatMap((c) => c.kept).sort((a, b) => compareRunIds(a.runId, b.runId));
       if (removed > 0) console.log(`${this.tagOf(sup)} gc: ${removed} worktree(s) recogido(s)`);
+      return collected.flatMap((c) => c.keptDirs);
     } catch (err) {
       console.error(`${this.tagOf(sup)} gc de worktrees falló: ${(err as Error).message}`);
+      return null;
     }
   }
 

@@ -163,6 +163,8 @@ export class Duckhunt42Platform implements Platform {
         ...(a.updateFailed ? { updateFailed: a.updateFailed } : {}),
         // los backends de agente (t#440 P4a): solo con otro driver activo además del principal; si no, nada.
         ...(a.backends ? { backends: a.backends } : {}),
+        // lo que el gc no borra solo (t#1045).
+        ...(a.worktrees ? { worktrees: a.worktrees } : {}),
       });
     } catch (err) {
       if (err instanceof PlatformRejectedError) throw err;

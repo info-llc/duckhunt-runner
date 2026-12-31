@@ -13,6 +13,8 @@
 // recuento (KeptWorktree: ficheros sin commitear y commits sin subir, los de sus submódulos incluidos;
 // nunca paths) que el daemon anuncia en cada claim hasta la siguiente recogida; el hilo de esa
 // conversación lo enseña con «pedir commit».
+// uno que su git ya no registra (t#1045) no se le pregunta a git ni se borra aquí: lo mide y lo recoge worktree-survey.ts, que
+// también lleva a duckhunt los que se conservan (`keptDirs`).
 // ids opacos (t#495, M1): el sufijo de conv-<id>/run-<id> es el id del run tal cual (run-id.ts::RUN_ID_RE);
 // los conv-<n> de siempre siguen casando. qué ids se le preguntan al server lo decide el daemon (el cable
 // legacy solo lleva numéricos).
@@ -21,6 +23,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CONVERSATION_WORKTREE_PREFIX, RUN_WORKTREE_PREFIX, describeWork, removeCleanWorktree, worktreeWork } from './worktree.js';
 import type { KeptWorktree } from '../../server-state.js';
+import { isRegisteredWorktree } from './worktree-survey.js';
 import { RUN_ID_RE } from '../../run-id.js';
 import { worktreesDir } from '../../paths.js';
 
@@ -84,6 +87,8 @@ export function chunk<T>(items: T[], size = CONVERSATIONS_QUERY_MAX): T[][] {
 export interface WorktreeCollection {
   removed: number;
   kept: KeptWorktree[];
+  // los directorios de lo conservado, runs incluidos.
+  keptDirs: string[];
 }
 
 /**
@@ -92,17 +97,19 @@ export interface WorktreeCollection {
  * fallar se loguea, nunca lanza.
  */
 export async function removeWorktrees(targets: WorktreeCandidate[], env: NodeJS.ProcessEnv): Promise<WorktreeCollection> {
-  const out: WorktreeCollection = { removed: 0, kept: [] };
+  const out: WorktreeCollection = { removed: 0, kept: [], keptDirs: [] };
   // i/o secuencial: cada `git worktree remove` toca el mismo repositorio.
   for (const c of targets) {
     const name = path.basename(c.dir);
     try {
+      if (!(await isRegisteredWorktree(c.dir, env))) continue;
       const work = await worktreeWork(c.dir, env);
       const keep = describeWork(work);
       if (keep) {
         // con submódulos git exige --force también a mano.
         const remove = work.submodules ? 'git worktree remove --force' : 'git worktree remove';
         console.warn(`[runner] worktree ${c.dir} conservado: ${keep} (bórralo a mano con \`${remove}\` cuando ya no lo necesites)`);
+        out.keptDirs.push(c.dir);
         if (c.kind === 'conversation') out.kept.push({ runId: c.runId, dirtyFiles: work.dirtyFiles, unpushedCommits: work.unpushedCommits });
         continue;
       }
