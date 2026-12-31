@@ -144,6 +144,10 @@ test('un .git que lleva al registro de otro worktree: se medirían el HEAD y el 
   assert.deepEqual([await isRegisteredWorktree(clone, a, env), await isRegisteredWorktree(clone, b, env)], [true, true]);
   fs.copyFileSync(path.join(b, '.git'), path.join(a, '.git'));
   assert.equal(await isRegisteredWorktree(clone, a, env), false);
+  const elsewhere = path.join(base, 'otro');
+  git(base, 'init', '-q', '-b', 'main', elsewhere);
+  fs.writeFileSync(path.join(clone, '.git', 'worktrees', 'conv-51', 'commondir'), `${path.join(elsewhere, '.git')}\n`);
+  assert.equal(await isRegisteredWorktree(clone, b, env), false, 'ni uno cuyo registro lleva a otro repo');
 });
 
 test('una carpeta de worktrees que es un enlace a otro sitio no se borra', async () => {

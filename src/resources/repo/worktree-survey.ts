@@ -119,8 +119,9 @@ const isFile = (p: string): boolean => fs.lstatSync(p, { throwIfNoEntry: false }
 /** ¿es un worktree enlazado que su propio git registra en esa ruta? (ver cabecera) */
 export async function isRegisteredWorktree(checkout: string, dir: string, env: NodeJS.ProcessEnv): Promise<boolean> {
   if (!isFile(path.join(dir, '.git')) || !(await isWorktreeRoot(dir, env))) return false;
-  const [own, admin] = await Promise.all([checkoutGitDir(checkout, env), gitMaybe(dir, ['rev-parse', '--absolute-git-dir'], env)]);
-  if (own === null || admin === null || path.dirname(fs.realpathSync(admin)) !== path.join(fs.realpathSync(own), WORKTREES_ADMIN_DIR)) return false;
+  const [own, theirs, admin] = await Promise.all([checkoutGitDir(checkout, env), gitMaybe(dir, COMMON_DIR, env), gitMaybe(dir, ['rev-parse', '--absolute-git-dir'], env)]);
+  if (own === null || theirs === null || admin === null || fs.realpathSync(theirs) !== fs.realpathSync(own)) return false;
+  if (path.dirname(fs.realpathSync(admin)) !== path.join(fs.realpathSync(own), WORKTREES_ADMIN_DIR)) return false;
   const back = path.join(admin, 'gitdir');
   if (!isFile(back)) return false;
   const target = path.resolve(admin, fs.readFileSync(back, 'utf-8').trim());
