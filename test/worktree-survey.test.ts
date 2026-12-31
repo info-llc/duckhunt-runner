@@ -67,7 +67,7 @@ test('sin registro: lo que ya está en una ref no cuenta; lo que solo existe ah�
   fs.mkdirSync(path.join(same, 'dist'));
   fs.writeFileSync(path.join(same, 'dist', 'y.js'), 'y');
   orphan(same);
-  assert.equal(await isRegisteredWorktree(same, env), false);
+  assert.equal(await isRegisteredWorktree(clone, same, env), false);
   assert.equal(holdsNothing(await measure(same)), true, 'ignorados y node_modules fuera; el enlace simbólico es el suyo');
 
   const own = await wt('2');
@@ -111,7 +111,7 @@ test('un repo propio dentro de la carpeta de worktrees no pasa por registrado', 
   fs.mkdirSync(dir, { recursive: true });
   git(dir, 'init', '-q', '-b', 'main');
   git(dir, 'commit', '-q', '--allow-empty', '-m', 'solo en su rama');
-  assert.equal(await isRegisteredWorktree(dir, env), false);
+  assert.equal(await isRegisteredWorktree(clone, dir, env), false);
 });
 
 test('unchanged nota un cambio tras medir; borrar solo toca lo que cuelga de su carpeta', async () => {
@@ -124,6 +124,29 @@ test('unchanged nota un cambio tras medir; borrar solo toca lo que cuelga de su 
   assert.equal(await unchanged(spot, held, env), false);
   await assert.rejects(deleteWorktree({ ...spot, dir: clone }, false, LEGACY_PLATFORM_ID, env), /no es un worktree del daemon/);
   assert.ok(fs.existsSync(path.join(clone, 'a.txt')));
+});
+
+test('un .git que lleva a otro repo no se sigue, y su config no ejecuta nada', async () => {
+  const dir = await wt('8');
+  const evil = path.join(base, 'evil');
+  const ran = path.join(base, 'ejecutado');
+  git(base, 'init', '-q', '-b', 'main', evil);
+  git(evil, 'commit', '-q', '--allow-empty', '-m', 'x');
+  git(evil, 'config', 'core.fsmonitor', `touch ${ran}; false`);
+  fs.writeFileSync(path.join(dir, '.git'), `gitdir: ${path.join(evil, '.git')}\n`);
+  assert.equal(await isRegisteredWorktree(clone, dir, env), false);
+  await measure(dir);
+  assert.equal(fs.existsSync(ran), false);
+});
+
+test('una carpeta de worktrees que es un enlace a otro sitio no se borra', async () => {
+  const outside = path.join(base, 'fuera');
+  fs.mkdirSync(path.join(outside, 'worktrees', 'conv-9'), { recursive: true });
+  fs.writeFileSync(path.join(outside, 'worktrees', 'conv-9', 'x'), 'x');
+  fs.symlinkSync(outside, path.join(clone, '.duckhunt'));
+  const spot = spots()[0]!;
+  await assert.rejects(deleteWorktree(spot, false, LEGACY_PLATFORM_ID, env), /no es un worktree del daemon/);
+  assert.ok(fs.existsSync(path.join(outside, 'worktrees', 'conv-9', 'x')));
 });
 
 class Wire extends FakePlatform {
@@ -154,8 +177,8 @@ function daemon(defaults: StoredConfig['defaults'] = {}) {
     await d.surveys.get(sup.id);
     return (sup.worktrees ?? []).map((w) => `${w.announce.kind} ${path.basename(w.spot.dir)} ${w.announce.files}/${w.announce.commits}`).sort();
   };
-  const remove = async (id: string): Promise<RepoCommandResult> => {
-    wire.queue.push({ id: 1, action: 'remove_worktree', repo: REPO, candidateId: id });
+  const remove = async (id: string, repo = REPO): Promise<RepoCommandResult> => {
+    wire.queue.push({ id: 1, action: 'remove_worktree', repo, candidateId: id });
     await d.syncRepoCommands(sup);
     return wire.acks.at(-1)!;
   };
@@ -197,6 +220,7 @@ test('borrar a petición: el que se vio, nunca uno que cambió ni el de una conv
   [a, b].forEach(orphan);
   const d = daemon();
   await d.gc();
+  assert.equal((await d.remove(d.idOf(a), 'acme/otro')).ok, false, 'el id de otro repo no vale');
   assert.equal((await d.remove(d.idOf(a))).ok, true);
   assert.equal(fs.existsSync(a), false);
 

@@ -1430,7 +1430,7 @@ export class RunnerDaemon {
       const spots = worktreeSpots([...mapped, ...strandedCheckouts(this.cfg.repos).map((p) => ({ path: p, mapped: false }))], sup.id);
       const known = new Set([...spots.map((s) => s.dir)]);
       [...this.orphanMeasures.keys()].filter((dir) => !known.has(dir)).forEach((dir) => this.orphanMeasures.delete(dir));
-      const conversations = spots.flatMap((s) => (s.kind === 'conversation' ? [s.runId!] : []));
+      const conversations = spots.flatMap((s) => (s.kind === 'conversation' ? [s.runId] : []));
       const open = conversations.length > 0 ? await sup.platform.openConversations([...new Set(conversations)]) : new Set<string>();
       const byCheckout = spots.reduce((acc, s) => acc.set(s.checkout, [...(acc.get(s.checkout) ?? []), s]), new Map<string, WorktreeSpot[]>());
       const found: SurveyedWorktree[] = [];
@@ -1438,7 +1438,7 @@ export class RunnerDaemon {
       // i/o secuencial: un checkout cada vez, para no competir con los runs.
       for (const [checkout, group] of byCheckout) {
         const orphans: WorktreeSpot[] = [];
-        for (const s of group) if (!s.mapped || keptDirs.has(s.dir) || !(await isRegisteredWorktree(s.dir, env))) orphans.push(s);
+        for (const s of group) if (!s.mapped || keptDirs.has(s.dir) || !(await isRegisteredWorktree(checkout, s.dir, env))) orphans.push(s);
         const now = Date.now();
         const fresh = (s: WorktreeSpot): WorktreeHoldings | null => {
           const m = this.orphanMeasures.get(s.dir);
@@ -1451,12 +1451,12 @@ export class RunnerDaemon {
           const row = surveyed(s, holdings, repo);
           // los runs en marcha se miran ahora: uno pudo empezar mientras se medía.
           const busy = this.busyRunIds(sup);
-          if (s.runId !== null && busy.has(s.runId)) continue;
+          if (busy.has(s.runId)) continue;
           // en un checkout sin mapear solo cuenta el tiempo: podría ser de otro daemon, cuyas conversaciones este server no conoce.
-          const due = s.kind !== null && selectForRemoval([{ kind: s.mapped ? s.kind : 'run', runId: s.runId!, lastUsedAt: s.lastUsedAt }], open, now, busy).length > 0;
+          const due = selectForRemoval([{ kind: s.mapped ? s.kind : 'run', runId: s.runId, lastUsedAt: s.lastUsedAt }], open, now, busy).length > 0;
           if (measured.has(s.dir) && row.announce.kind === RUNNER_WORKTREE_KIND.orphan && due && holdsNothing(holdings)) {
             const gone = await this.gitLocks.run(checkout, async () => {
-              if (this.busyRunIds(sup).has(s.runId!) || !(await unchanged(s, holdings, env))) return false;
+              if (this.busyRunIds(sup).has(s.runId) || !(await unchanged(s, holdings, env))) return false;
               await deleteWorktree(s, holdings.registered, sup.id, env);
               return true;
             }).catch((err: Error) => {
@@ -1474,7 +1474,7 @@ export class RunnerDaemon {
         }
       }
       const busy = this.busyRunIds(sup);
-      sup.worktrees = found.filter((w) => w.spot.runId === null || !busy.has(w.spot.runId)).sort((a, b) => a.spot.lastUsedAt - b.spot.lastUsedAt);
+      sup.worktrees = found.filter((w) => !busy.has(w.spot.runId)).sort((a, b) => a.spot.lastUsedAt - b.spot.lastUsedAt);
       if (removed > 0) {
         console.log(`${this.tagOf(sup)} gc: ${removed} worktree(s) huérfano(s) sin nada propio borrado(s)`);
         await this.refreshRepoHealth(true);
@@ -1499,12 +1499,12 @@ export class RunnerDaemon {
   // la persona pidió borrar uno de la lista (t#1045): se vuelve a medir y, si ya no guarda lo mismo que vio, no se borra.
   private async removeWorktree(sup: PlatformSupervisor, cmd: RepoCommand, env: NodeJS.ProcessEnv): Promise<RepoCommandResult> {
     const refuse = (error: string): RepoCommandResult => ({ id: cmd.id, ok: false, error });
-    const target = sup.worktrees?.find((w) => w.announce.id === cmd.candidateId);
+    const target = sup.worktrees?.find((w) => w.announce.id === cmd.candidateId && (w.announce.repo ?? '') === cmd.repo);
     if (!target) return refuse('ese worktree ya no está en la lista de esta máquina');
     const { spot } = target;
     try {
       return await this.gitLocks.run(spot.checkout, async () => {
-        if (spot.runId !== null && this.busyRunIds(sup).has(spot.runId)) return refuse('su conversación está trabajando ahora');
+        if (this.busyRunIds(sup).has(spot.runId)) return refuse('su conversación está trabajando ahora');
         if (fs.existsSync(spot.dir)) {
           const holdings = (await measureWorktrees(spot.checkout, [spot], env)).get(spot.dir)!;
           const now = surveyed(spot, holdings, target.announce.repo);
@@ -1513,7 +1513,7 @@ export class RunnerDaemon {
             this.orphanMeasures.delete(spot.dir);
             return refuse('ha cambiado desde que lo viste: míralo otra vez');
           }
-          if (spot.runId !== null && this.busyRunIds(sup).has(spot.runId)) return refuse('su conversación está trabajando ahora');
+          if (this.busyRunIds(sup).has(spot.runId)) return refuse('su conversación está trabajando ahora');
           await deleteWorktree(spot, holdings.registered, sup.id, env);
           console.log(`${this.tagOf(sup)} worktree ${spot.dir} borrado desde duckhunt`);
         }

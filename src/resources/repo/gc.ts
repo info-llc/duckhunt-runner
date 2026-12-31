@@ -102,7 +102,7 @@ export async function removeWorktrees(targets: WorktreeCandidate[], env: NodeJS.
   for (const c of targets) {
     const name = path.basename(c.dir);
     try {
-      if (!(await isRegisteredWorktree(c.dir, env))) continue;
+      if (!(await isRegisteredWorktree(c.repoPath, c.dir, env))) continue;
       const work = await worktreeWork(c.dir, env);
       const keep = describeWork(work);
       if (keep) {

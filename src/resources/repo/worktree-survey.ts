@@ -3,9 +3,10 @@
 // los demás uno a uno desde duckhunt.
 // - huérfano = su git ya no lo registra (el prune de otra máquina con el .git sincronizado, un .git perdido, los apartados en
 //   .orphaned/) o vive en un checkout que ya no está mapeado. el gc les preguntaba a git, que fallaba, y se quedaban para siempre.
-// - registrado = SU `git worktree list` lo nombra y su .git es un fichero. no basta con que git responda dentro: sin .git
+// - registrado = el git del CHECKOUT lo nombra en su `worktree list` y el .git del worktree lleva a ese mismo git. no basta con que git responda dentro: sin .git
 //   contesta por el checkout de encima (sus cambios se contaban como de la conversación), y con el registro de otra máquina
-//   el HEAD y el índice son los de allí.
+//   el HEAD y el índice son los de allí. un .git que lleve a otro repo (lo pudo escribir un agente) no se sigue: su config
+//   podría ejecutar algo en un simple status.
 // - sin registro no hay HEAD ni índice con los que comparar: se mira el contenido. un fichero no ignorado cuyo blob no alcanza
 //   ninguna ref del checkout solo existe ahí. node_modules no cuenta aunque falte el .gitignore. los commits sin rama no se
 //   ven, pero su contenido sí, como ficheros. ante cualquier fallo de git, null: no se sabe, nunca se borra solo.
@@ -47,9 +48,9 @@ export interface WorktreeSpot {
   // el checkout está en el mapa: su gc recoge los registrados.
   mapped: boolean;
   dir: string;
-  // de conversación o de run, por su nombre; null = un nombre que no es del daemon.
-  kind: 'conversation' | 'run' | null;
-  runId: string | null;
+  // de conversación o de run, por su nombre: una carpeta con otro nombre no es del daemon y ni se mira.
+  kind: 'conversation' | 'run';
+  runId: string;
   lastUsedAt: number;
 }
 
@@ -78,12 +79,11 @@ const dirsIn = (root: string): string[] =>
         .map((e) => path.join(root, e.name))
     : [];
 
-function spotOf(checkout: string, mapped: boolean, dir: string, parked: boolean): WorktreeSpot {
+function spotOf(checkout: string, mapped: boolean, dir: string, parked: boolean): WorktreeSpot[] {
   const name = parked ? path.basename(dir).replace(PARKED_SUFFIX_RE, '') : path.basename(dir);
   const [kind, prefix] = name.startsWith(CONVERSATION_WORKTREE_PREFIX) ? (['conversation', CONVERSATION_WORKTREE_PREFIX] as const) : (['run', RUN_WORKTREE_PREFIX] as const);
   const runId = name.startsWith(prefix) ? name.slice(prefix.length) : '';
-  const known = RUN_ID_RE.test(runId);
-  return { checkout, mapped, dir, kind: known ? kind : null, runId: known ? runId : null, lastUsedAt: fs.statSync(dir).mtimeMs };
+  return RUN_ID_RE.test(runId) ? [{ checkout, mapped, dir, kind, runId, lastUsedAt: fs.statSync(dir).mtimeMs }] : [];
 }
 
 /** los worktrees de una plataforma en esos checkouts, los apartados incluidos. */
@@ -94,19 +94,29 @@ export function worktreeSpots(checkouts: readonly { path: string; mapped: boolea
     return [
       ...dirsIn(root)
         .filter((dir) => dir !== parked)
-        .map((dir) => spotOf(checkout, mapped, dir, false)),
-      ...dirsIn(parked).map((dir) => spotOf(checkout, mapped, dir, true)),
+        .flatMap((dir) => spotOf(checkout, mapped, dir, false)),
+      ...dirsIn(parked).flatMap((dir) => spotOf(checkout, mapped, dir, true)),
     ];
   });
 }
 
+const COMMON_DIR = ['rev-parse', '--path-format=absolute', '--git-common-dir'];
+// nada de lo que se mira aquí debe ejecutar un hook ni un fsmonitor.
+const INERT = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
+
+// el git del checkout, si es uno de verdad.
+const checkoutGitDir = async (checkout: string, env: NodeJS.ProcessEnv): Promise<string | null> =>
+  (await isWorktreeRoot(checkout, env)) ? gitMaybe(checkout, COMMON_DIR, env) : null;
+
 const isFile = (p: string): boolean => fs.lstatSync(p, { throwIfNoEntry: false })?.isFile() ?? false;
 
 /** ¿es un worktree enlazado que su propio git registra en esa ruta? (ver cabecera) */
-export async function isRegisteredWorktree(dir: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+export async function isRegisteredWorktree(checkout: string, dir: string, env: NodeJS.ProcessEnv): Promise<boolean> {
   if (!isFile(path.join(dir, '.git')) || !(await isWorktreeRoot(dir, env))) return false;
+  const [own, theirs] = await Promise.all([checkoutGitDir(checkout, env), gitMaybe(dir, COMMON_DIR, env)]);
+  if (own === null || theirs === null || fs.realpathSync(own) !== fs.realpathSync(theirs)) return false;
   const real = fs.realpathSync(dir);
-  const list = (await gitMaybe(dir, ['worktree', 'list', '--porcelain'], env)) ?? '';
+  const list = (await gitMaybe(checkout, ['worktree', 'list', '--porcelain'], env)) ?? '';
   return list
     .split('\n')
     .filter((line) => line.startsWith(WORKTREE_LINE_PREFIX))
@@ -119,7 +129,7 @@ const printOf = (parts: readonly string[]): string => sha('sha256', parts.join('
 const sampleOf = (files: readonly string[]): string[] => files.slice(0, RUNNER_WORKTREE_SAMPLE_MAX).map((f) => f.slice(0, RUNNER_WORKTREE_PATH_MAX_CHARS));
 
 async function out(cwd: string, args: string[], env: NodeJS.ProcessEnv): Promise<string> {
-  const { stdout } = await execFileP('git', args, { cwd, env, timeout: GIT_TIMEOUT_MS, encoding: 'utf-8', maxBuffer: GIT_MAX_BUFFER });
+  const { stdout } = await execFileP('git', [...INERT, ...args], { cwd, env, timeout: GIT_TIMEOUT_MS, encoding: 'utf-8', maxBuffer: GIT_MAX_BUFFER });
   return stdout;
 }
 
@@ -133,7 +143,7 @@ async function registeredHoldings(dir: string, env: NodeJS.ProcessEnv): Promise<
   const [work, head, status] = await Promise.all([
     worktreeWork(dir, env),
     out(dir, ['rev-parse', 'HEAD'], env),
-    out(dir, ['status', '--porcelain', '--no-renames', '--ignore-submodules=none', '--untracked-files=all', '-z'], env),
+    out(dir, ['status', '--porcelain', '--no-renames', '--ignore-submodules=dirty', '--untracked-files=all', '-z'], env),
   ]);
   const entries = status.split('\0').filter((e) => e !== '');
   const files = entries.map((e) => e.slice(3));
@@ -199,10 +209,6 @@ async function listFiles(gitDir: string, dir: string, env: NodeJS.ProcessEnv): P
 
 const seenOf = (dir: string, files: readonly string[]): string => printOf(files.map((f) => `${f} ${statPrint(path.join(dir, f))}`));
 
-// el git del checkout, si es uno de verdad.
-const checkoutGitDir = async (checkout: string, env: NodeJS.ProcessEnv): Promise<string | null> =>
-  (await isWorktreeRoot(checkout, env)) ? gitMaybe(checkout, ['rev-parse', '--path-format=absolute', '--git-common-dir'], env) : null;
-
 async function orphanFiles(gitDir: string, dir: string, env: NodeJS.ProcessEnv): Promise<OrphanFiles> {
   const listed = await listFiles(gitDir, dir, env);
   // antes de hashear: un cambio durante la medida también se nota.
@@ -250,7 +256,7 @@ export async function measureWorktrees(checkout: string, spots: readonly Worktre
   const registered = new Set<string>();
   const measured = new Map<string, WorktreeHoldings>();
   for (const { dir } of spots) {
-    if (!(await isRegisteredWorktree(dir, env))) continue;
+    if (!(await isRegisteredWorktree(checkout, dir, env))) continue;
     registered.add(dir);
     measured.set(
       dir,
@@ -266,7 +272,7 @@ export async function measureWorktrees(checkout: string, spots: readonly Worktre
 
 /** ¿sigue guardando lo mismo que cuando se midió? */
 export async function unchanged(spot: WorktreeSpot, holdings: WorktreeHoldings, env: NodeJS.ProcessEnv): Promise<boolean> {
-  if ((await isRegisteredWorktree(spot.dir, env)) !== holdings.registered) return false;
+  if ((await isRegisteredWorktree(spot.checkout, spot.dir, env)) !== holdings.registered) return false;
   if (holdings.registered) return (await registeredHoldings(spot.dir, env)).seen === holdings.seen;
   const gitDir = await checkoutGitDir(spot.checkout, env);
   return gitDir !== null && seenOf(spot.dir, await listFiles(gitDir, spot.dir, env)) === holdings.seen;
@@ -281,12 +287,13 @@ export function surveyed(spot: WorktreeSpot, holdings: WorktreeHoldings, repo: s
 
 /**
  * borra un worktree del daemon, guarde lo que guarde: quien llama ya midió y decidió. con registro, git (que suelta también el
- * suyo); sin él, su directorio y nada más. un directorio que no cuelga de donde el daemon los crea no se toca.
+ * suyo); sin él, su directorio y nada más. lo que no cuelga de donde el daemon los crea, o llega ahí por un enlace, no se toca.
  */
 export async function deleteWorktree(spot: WorktreeSpot, registered: boolean, platform: string, env: NodeJS.ProcessEnv): Promise<void> {
   const root = worktreesDir(spot.checkout, platform);
   const parent = path.dirname(spot.dir);
-  if ((parent !== root && parent !== path.join(root, ORPHANED_WORKTREES_DIR)) || !fs.lstatSync(spot.dir).isDirectory()) throw new Error(`${spot.dir} no es un worktree del daemon`);
+  const real = path.join(fs.realpathSync(spot.checkout), path.relative(spot.checkout, spot.dir));
+  if ((parent !== root && parent !== path.join(root, ORPHANED_WORKTREES_DIR)) || fs.realpathSync(spot.dir) !== real || !fs.lstatSync(spot.dir).isDirectory()) throw new Error(`${spot.dir} no es un worktree del daemon`);
   if (registered) {
     const gitDir = (await out(spot.dir, ['rev-parse', '--path-format=absolute', '--git-common-dir'], env)).trim();
     await out(root, [`--git-dir=${gitDir}`, 'worktree', 'remove', '--force', '--end-of-options', spot.dir], env);
