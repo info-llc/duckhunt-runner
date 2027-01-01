@@ -87,7 +87,7 @@ With it on, an edit conversation can't change what Claude runs when it starts (`
 
 What changes for the run: it can't edit your own skills or commands, `sudo` and `systemctl --user` don't work, and whatever it leaves in the background stops when the run does. It isn't a full sandbox: the rest of your home stays writable, and access to Docker gets around it.
 
-Each conversation works in its own git worktree, cut from `origin/<branch>`, so it can't disturb your working copy. It survives between steps, so its edits are still there when you answer or follow up; the daemon cleans it up later, never when it holds uncommitted changes. In the conversation, `/` suggests your commands and skills, `@` suggests files, attachments travel with your message, and editing one of your earlier messages continues the conversation from there.
+Each conversation works in its own git worktree, cut from `origin/<branch>`, so it can't disturb your working copy. It survives between steps, so its edits are still there when you answer or follow up; the daemon cleans it up later, never when it holds uncommitted changes. Worktrees git has lost track of are cleaned up too if everything in them is already in the repo; duckhunt lists the rest, and those that hold unsaved work, so you can delete them one by one. In the conversation, `/` suggests your commands and skills, `@` suggests files, attachments travel with your message, and editing one of your earlier messages continues the conversation from there.
 
 ## Other agents
 

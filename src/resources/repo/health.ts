@@ -156,6 +156,13 @@ export function inspectCheckouts(dirs: string[], env: NodeJS.ProcessEnv): Promis
   return inBatches([...new Set(dirs)], (dir) => inspect(dir, env));
 }
 
+/** los checkouts de al lado de los mapeados, sin mapear, que pueden guardar worktrees del daemon. */
+export function strandedCheckouts(repos: Record<string, RepoConfig>): string[] {
+  const mapped = Object.values(repos).map((rc) => path.resolve(rc.path));
+  const parents = [...new Set(mapped.map((p) => path.dirname(p)))].filter((p) => fs.existsSync(p));
+  return siblingDirs(parents, new Set(mapped.map(realOrSelf)));
+}
+
 // hermanos de los checkouts mapeados que son checkouts git o guardan worktrees del daemon.
 function siblingDirs(parents: string[], mappedReals: ReadonlySet<string>): string[] {
   return parents.flatMap((parent) =>

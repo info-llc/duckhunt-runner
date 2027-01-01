@@ -9,14 +9,15 @@
 // prove_on y prove_off (t#972) encienden y apagan la prueba de arreglos de un repo (proof-setup.ts) con la misma regla: el id es
 // el de los tests que esta máquina reconoció y anunció, y se vuelven a reconocer aquí; nunca llega un comando. encenderla la
 // deja sin probar: la prueba el daemon después.
+// remove_worktree (t#1045) va por la misma cola pero no toca el mapa: lo aplica el daemon (resources/repo/worktree-survey.ts).
 
 import type { RepoConfig } from './config.js';
 import { hasProveFile, provable } from './proof-setup.js';
 import { inspectCheckouts } from './resources/repo/health.js';
 import { sameRepoKey } from './repo-key.js';
-import { REPO_PROOF_ACTION } from './vendor/runner-protocol/index.js';
+import { REPO_PROOF_ACTION, WORKTREE_REMOVE_ACTION } from './vendor/runner-protocol/index.js';
 
-export const REPO_COMMAND_ACTION = { unmap: 'unmap', remap: 'remap', proveOn: REPO_PROOF_ACTION.on, proveOff: REPO_PROOF_ACTION.off } as const;
+export const REPO_COMMAND_ACTION = { unmap: 'unmap', remap: 'remap', proveOn: REPO_PROOF_ACTION.on, proveOff: REPO_PROOF_ACTION.off, removeWorktree: WORKTREE_REMOVE_ACTION } as const;
 export type RepoCommandAction = (typeof REPO_COMMAND_ACTION)[keyof typeof REPO_COMMAND_ACTION];
 
 /** comando pendiente tal como lo entrega POST /api/runner/repo-commands. */
@@ -91,6 +92,7 @@ export async function applyRepoCommand(
     const { checked: _, ...prove } = current.prove ?? { on: true };
     return { repos: { ...repos, [cmd.repo]: { ...current, prove: { ...prove, on: true } } }, result: { id: cmd.id, ok: true }, log: `prueba de arreglos de ${cmd.repo} encendida desde duckhunt` };
   }
+  if (cmd.action !== REPO_COMMAND_ACTION.remap) return failed(repos, cmd.id, 'este cambio no es del mapa de repos');
   const target = cmd.candidateId ? candidates.get(cmd.candidateId) : undefined;
   if (!target || target.repo !== cmd.repo) return failed(repos, cmd.id, 'carpeta desconocida para este repo: vuelve a elegirla');
   // la foto puede tener minutos: la carpeta se vuelve a comprobar justo antes de mapearla.

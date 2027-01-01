@@ -15,6 +15,7 @@
 
 import type { ClaimResponse } from '../claim.js';
 import type { RunLease } from '../run-lease.js';
+import type { SurveyedWorktree } from '../resources/repo/worktree-survey.js';
 import { readServerState, serverStateChanged, writeServerState, type KeptWorktree, type RunnerBlock, type ServerState } from '../server-state.js';
 import { CLAIM_RESULT, PlatformRejectedError, PROTOCOL, type ClaimAnnounce, type ClaimResult, type Platform } from './platform.js';
 
@@ -48,6 +49,8 @@ export class PlatformSupervisor {
   readonly leases = new Set<RunLease>();
   // conversaciones que su último gc conservó por guardar trabajo (null = aún no recogió: no se anuncia).
   keptWorktrees: KeptWorktree[] | null = null;
+  // los worktrees que la persona puede borrar desde duckhunt (t#1045); null = aún sin mirar.
+  worktrees: SurveyedWorktree[] | null = null;
   lastGcAt = 0;
   // el poll espera un slot (pool o cuota llenos): lo despierta cualquier slot que se libere, no solo uno suyo.
   blocked = false;

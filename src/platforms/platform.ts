@@ -34,7 +34,7 @@ import type {
   RunContextFields,
   UsageLimitsFields,
   V0BackendInfo,
-  RepoProofAnnounce,
+  RepoProofAnnounce, RunnerWorktreeAnnounce,
 } from '../vendor/runner-protocol/index.js';
 import type { Exposure, ToolsetCeiling } from './types.js';
 
@@ -80,6 +80,8 @@ export interface ClaimAnnounce {
   repoCandidates: readonly RepoChoice[] | null;
   // la prueba de arreglos de cada repo (t#972, proof-setup.ts), solo a la legacy; null = aún sin mirar.
   repoProofs: readonly RepoProofAnnounce[] | null;
+  // los worktrees que el gc no borra solo (t#1045, worktree-survey.ts), solo a la legacy; null = aún sin mirar.
+  worktrees: readonly RunnerWorktreeAnnounce[] | null;
   // ids de cuenta aws expuestos (los que conoce el cable legacy).
   awsAccounts: readonly string[];
   // todas las claves aws expuestas, `default` incluida (las anuncia el cable v0 como recursos).
