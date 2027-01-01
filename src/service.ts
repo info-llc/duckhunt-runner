@@ -107,7 +107,7 @@ export function systemdUnit(command: readonly string[], env: Record<string, stri
   return [
     '[Unit]',
     'Description=duckhunt runner (agent runs on this machine)',
-    'Documentation=https://github.com/miermontoto/duckhunt-runner#readme',
+    'Documentation=https://github.com/info-llc/duckhunt-runner#readme',
     'After=network-online.target',
     '',
     '[Service]',
